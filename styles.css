@@ -1,0 +1,136 @@
+/* ==========================================================================
+   Active Folder Scope Plugin Styles
+   ========================================================================== */
+
+/* Toolbar button: accent colour while scope mode is on */
+.nav-action-button.active-folder-scope-explorer-btn {
+  position: relative;
+  transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+.nav-action-button.active-folder-scope-explorer-btn.is-active {
+  color: var(--interactive-accent);
+}
+
+.nav-action-button.active-folder-scope-explorer-btn:active {
+  color: var(--interactive-accent-hover, var(--interactive-accent));
+}
+
+/* Hidden vault root file count on the toolbar button */
+.nav-action-button.active-folder-scope-explorer-btn[data-afs-root-hidden]::after {
+  content: attr(data-afs-root-hidden);
+  position: absolute;
+  top: 0;
+  right: 0;
+  min-width: 12px;
+  height: 12px;
+  padding: 0 3px;
+  border-radius: 6px;
+  font-size: 9px;
+  font-weight: var(--font-semibold, 600);
+  line-height: 12px;
+  text-align: center;
+  color: var(--text-on-accent);
+  background-color: var(--interactive-accent);
+  pointer-events: none;
+}
+
+/* Right-aligned container for folder state indicator + hidden count badge */
+.nav-folder-title:has(.afs-folder-meta) .nav-folder-title-content {
+  margin-inline-end: var(--size-4-1, 4px);
+}
+
+.nav-folder-title .afs-folder-meta {
+  flex: 0 0 auto;
+  align-self: center;
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Subtle reason/state indicator icon */
+.nav-folder-title .afs-state-indicator {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+  opacity: 0.6;
+  transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.nav-folder-title .afs-state-indicator svg {
+  width: 12px;
+  height: 12px;
+}
+
+.nav-folder-title:hover .afs-state-indicator {
+  opacity: 1;
+  color: var(--text-muted);
+}
+
+/* Hidden file count pill */
+.nav-folder-title .afs-hidden-badge {
+  padding: 0 5px;
+  border-radius: var(--radius-s, 4px);
+  font-size: var(--font-ui-smaller, 12px);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  background-color: var(--background-modifier-hover);
+}
+
+.nav-folder-title:hover .afs-hidden-badge {
+  color: var(--text-muted);
+}
+
+/* Dimmed parent-folder files (Dim mode) */
+.nav-file-title.afs-dimmed-file {
+  opacity: 0.38;
+  transition: opacity 0.15s ease;
+}
+
+.nav-file-title.afs-dimmed-file:hover,
+.nav-file-title.afs-dimmed-file.is-active {
+  opacity: 1;
+}
+
+/* Settings: folder rule chip list */
+.afs-rule-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -6px 0 14px;
+}
+
+.afs-rule-empty {
+  font-size: var(--font-ui-small);
+  color: var(--text-faint);
+}
+
+.afs-rule-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px 2px 8px;
+  border-radius: var(--radius-s, 4px);
+  background-color: var(--background-modifier-hover);
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller, 12px);
+  color: var(--text-normal);
+}
+
+.afs-rule-chip.is-missing {
+  color: var(--text-warning);
+  outline: 1px solid var(--text-warning);
+}
+
+.afs-rule-chip-remove {
+  padding: 2px;
+  height: 18px;
+  width: 18px;
+}
+
+.afs-rule-chip-remove svg {
+  width: 12px;
+  height: 12px;
+}
