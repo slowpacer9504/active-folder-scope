@@ -433,8 +433,10 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
     // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey }
     this.treeStates = new WeakMap();
+    this.folderStructure = new WeakMap();
     this.patchedCollapseTrees = new WeakSet();
     this.patchedFilterTrees = new WeakSet();
+    this.patchedRenamePrototypes = new WeakSet();
     this.metaEls = new WeakMap();
     this.injectedButtons = new Set();
     this.folderClickPatched = false;
@@ -716,6 +718,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
   }
 
   invalidateAppliedKeys() {
+    this.folderStructure = new WeakMap();
     for (const view of this.getExplorerViews()) {
       const state = this.treeStates.get(view.tree);
       if (state) state.lastAppliedKey = undefined;
@@ -778,7 +781,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
   getFoldSnapshots() {
     const { foldSnapshot } = this.settings;
-    if (!Array.isArray(foldSnapshot)) return foldSnapshot || {};
+    if (!Array.isArray(foldSnapshot)) return { ...foldSnapshot };
     const snapshots = {};
     for (const view of this.getExplorerViews()) {
       const key = this.getExplorerKey(view);
@@ -789,11 +792,18 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
   restorePendingFolds() {
     const snapshot = this.settings.foldSnapshot;
-    if (!snapshot || this.settings.scopeEnabled) return false;
+    if (!snapshot || this.settings.scopeEnabled || this.app.workspace.layoutReady === false) return false;
     const snapshots = this.getFoldSnapshots();
-    let restored = false;
+    const liveKeys = new Set(this.getExplorerLeaves().map(leaf => leaf.id));
+    let changed = false;
+    for (const key of Object.keys(snapshots)) {
+      if (!liveKeys.has(key)) {
+        delete snapshots[key];
+        changed = true;
+      }
+    }
     for (const view of this.getExplorerViews()) {
-      if (view.searchQuery || view.ready === false) continue;
+      if (view.searchQuery || view.fileBeingRenamed || view.ready === false) continue;
       const key = this.getExplorerKey(view);
       const list = snapshots[key];
       if (!Array.isArray(list)) continue;
@@ -809,11 +819,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         }
       }
       delete snapshots[key];
-      restored = true;
+      changed = true;
       this.finishTreeUpdate(view, { allCollapsed: !anyExpanded });
     }
-    if (restored) this.settings.foldSnapshot = Object.keys(snapshots).length ? snapshots : null;
-    return restored;
+    if (changed) this.settings.foldSnapshot = Object.keys(snapshots).length ? snapshots : null;
+    return changed;
   }
 
   // ---------------------------------------------------------------------------
@@ -982,7 +992,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     if (revealFile && view.fileItems[revealFile.path] && tree.infinityScroll &&
         typeof tree.infinityScroll.scrollIntoView === 'function') {
       const doScroll = () => {
-        if (this.unloaded) return;
+        if (this.unloaded || view.fileBeingRenamed) return;
         const target = view.fileItems[revealFile.path];
         if (target) tree.infinityScroll.scrollIntoView(target);
       };
@@ -1030,6 +1040,12 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
     for (const view of readyViews) {
       const state = this.getTreeState(view.tree, view);
+      if (view.fileBeingRenamed) {
+        // The tree can unmount the inline editor when its parent folds.
+        state.lastAppliedKey = undefined;
+        state.renameSyncPending = true;
+        continue;
+      }
       const hasFilterApi = this.hasTreeFilterApi(view.tree);
       const foreignFilter = Boolean(view.tree.filter && !this.isFilterActive(view.tree));
       const effectiveMode = (mode === 'hide' && !hasFilterApi) ? 'dim' : mode;
@@ -1064,7 +1080,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       }
 
       if (refold) {
-        this.finishTreeUpdate(view, { allCollapsed: !anyExpanded, revealFile: activeFile });
+        this.finishTreeUpdate(view, {
+          allCollapsed: !anyExpanded,
+          revealFile: state.renameSyncPending ? null : activeFile
+        });
+        state.renameSyncPending = false;
         state.lastAppliedKey = scope.key;
       }
       this.updateFolderMeta(view);
@@ -1198,7 +1218,13 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     if (this.scope.visible.has(parent.path)) return true;
     if (state && state.revealed.has(parent.path)) return true;
     if (isRootFolder(parent)) return !this.settings.hideRootFiles;
-    return !hasSubfolders(parent);
+    const childCount = parent.children.length;
+    let structure = this.folderStructure.get(parent);
+    if (structure?.childCount !== childCount) {
+      structure = { childCount, hasSubfolders: hasSubfolders(parent) };
+      this.folderStructure.set(parent, structure);
+    }
+    return !structure.hasSubfolders;
   }
 
   shouldShowItem(item, state) {
@@ -1618,9 +1644,28 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       // Native Collapse/Expand All button -> tree.toggleCollapseAll() -> tree.setCollapseAll()
       if (!this.patchedCollapseTrees.has(tree) && typeof tree.setCollapseAll === 'function') {
         this.patchedCollapseTrees.add(tree);
-        this.register(patchMethod(tree, 'setCollapseAll', original => function (...args) {
-          plugin.onNativeCollapseAll(view);
-          return original.apply(this, args);
+        this.register(patchMethod(tree, 'setCollapseAll', original => function (collapsed, ...rest) {
+          if (this.isAllCollapsed !== collapsed) plugin.onNativeCollapseAll(view);
+          return original.call(this, collapsed, ...rest);
+        }));
+      }
+
+      const viewPrototype = Object.getPrototypeOf(view);
+      if (!this.patchedRenamePrototypes.has(viewPrototype) && typeof viewPrototype.exitRename === 'function') {
+        this.patchedRenamePrototypes.add(viewPrototype);
+        this.register(patchMethod(viewPrototype, 'exitRename', original => function (...args) {
+          const wasRenaming = Boolean(this.fileBeingRenamed);
+          const result = original.apply(this, args);
+          if (wasRenaming && !this.fileBeingRenamed) {
+            const state = plugin.treeStates.get(this.tree);
+            if (plugin.settings.scopeEnabled) {
+              if (state?.renameSyncPending) plugin.debouncedSync();
+            } else {
+              if (state) state.renameSyncPending = false;
+              if (plugin.restorePendingFolds()) plugin.saveSettings();
+            }
+          }
+          return result;
         }));
       }
 
