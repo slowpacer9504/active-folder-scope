@@ -1,22 +1,26 @@
 # Active Folder Scope
 
-Keep your folder tree in view while the built-in File Explorer follows the folders you are working in. Open a note in another folder and the scope follows. Turn scope mode off to restore the folders you had open before.
+Keep the folder tree visible in Obsidian's built-in File Explorer while focusing the file list on the active note's folder. Open a note in another folder and the scope follows. Use the toolbar toggle to restore your previous folder layout when you're done.
 
 ![The file explorer follows the open note from Atlas to Harbor, then restores the original folder layout when scope is turned off.](docs/demo.gif)
 
-The demo uses zero recent folders to make the scope change visible.
+The demo sets **Keep recent folders open** to **0** so the change is easier to see.
 
 ## Install
 
 Requires Obsidian 1.15.1 or later on desktop. Tested on macOS with Obsidian 1.15.1.
 
-For manual installation, copy `main.js`, `manifest.json`, and `styles.css` from the release into `.obsidian/plugins/active-folder-scope/` in your vault. Reload Obsidian and enable **Active Folder Scope** under **Settings → Community plugins**.
+1. Under **Assets** in the latest release, download `main.js`, `manifest.json`, and `styles.css`. [Latest GitHub release](https://github.com/slowpacer9504/active-folder-scope/releases/latest)
+2. Copy the three files into `.obsidian/plugins/active-folder-scope/` in your vault. Create the folder if needed.
+3. Reload Obsidian and enable **Active Folder Scope** under **Settings → Community plugins**.
 
 ## Use
 
 1. Open a note and click the folder-tree icon in the File Explorer toolbar to turn scope mode on.
 2. Open a note in another folder. The file list follows the new folder. By default, the previous working folder also stays in scope.
 3. Click the same icon again to turn scope mode off and restore your previous folder layout.
+
+If you turn scope mode off during a File Explorer search, clear the search to restore the previous layout. Using the built-in **Collapse all** or **Expand all** button turns scope mode off and keeps the resulting folder layout.
 
 Right-click the toolbar icon to switch how far the tree expands, reveal hidden files, or turn off scope mode while keeping the current layout. Under **Settings → Active Folder Scope**, you can hide or dim files in inactive parent folders, include folders from open tabs, and set exceptions for specific folders.
 
