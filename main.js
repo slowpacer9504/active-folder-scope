@@ -185,6 +185,21 @@ class FolderSuggestModal extends obsidian.FuzzySuggestModal {
   }
 }
 
+function describeOptions(options, note) {
+  return createFragment(fragment => {
+    options.forEach(([label, description], index) => {
+      if (index > 0) fragment.createEl('br');
+      fragment.createEl('strong', { text: label });
+      fragment.appendText(` — ${description}`);
+    });
+    if (note) {
+      fragment.createEl('br');
+      fragment.createEl('br');
+      fragment.appendText(note);
+    }
+  });
+}
+
 class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -216,7 +231,13 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
 
     new obsidian.Setting(containerEl)
       .setName('Expand folders')
-      .setDesc('Full tree: every folder that has subfolders stays open. Up to a depth: only that many levels stay open. Active path only: just the folders leading to your notes (accordion). You can also switch this from the toolbar button\'s right-click menu.')
+      .setDesc(describeOptions([
+        [EXPAND_MODE_LABELS.all, 'Open every folder that contains subfolders.'],
+        [EXPAND_MODE_LABELS.depth, 'Open folders up to the depth set below.'],
+        [EXPAND_MODE_LABELS.path, 'Open the paths to your working folders.']
+      ], this.app.isMobile
+        ? 'Use Cycle expand mode in the command palette to switch modes.'
+        : "You can also switch modes from the toolbar button's right-click menu."))
       .addDropdown(dropdown => dropdown
         .addOptions(EXPAND_MODE_LABELS)
         .setValue(s.expandMode)
@@ -229,7 +250,10 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
     if (s.expandMode === 'depth') {
       new obsidian.Setting(containerEl)
         .setName('Expansion depth')
-        .setDesc('1 = only top-level folders open (their subfolders are listed but closed), 2 = one more level, and so on.')
+        .setDesc(describeOptions([
+          ['1', 'Open top-level folders and leave their subfolders closed.'],
+          ['2 and higher', 'Each step opens one more level.']
+        ]))
         .addSlider(slider => slider
           .setLimits(1, 6, 1)
           .setValue(s.expandDepth)
@@ -252,7 +276,10 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
 
     new obsidian.Setting(containerEl)
       .setName('Keep recent folders open')
-      .setDesc('Also keep the files of the last N folders you worked in visible, so switching back and forth does not close them. 0 = only the current folder.')
+      .setDesc(describeOptions([
+        ['0', 'Skip recent folders.'],
+        ['1–5', 'Keep files from that many recently used folders visible.']
+      ]))
       .addSlider(slider => slider
         .setLimits(0, 5, 1)
         .setValue(s.recentFolderCount)
@@ -262,15 +289,16 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
           await saveAndResync();
         }));
 
+    const openTabsLabels = { off: 'Off (active note only)', visible: 'Visible tabs', all: 'All open tabs' };
     new obsidian.Setting(containerEl)
       .setName('Folders of open tabs')
-      .setDesc('Also treat the folders of other open notes as active. Visible tabs: notes you can see in split panes. All tabs: every open tab, including background ones.')
+      .setDesc(describeOptions([
+        [openTabsLabels.off, 'Skip folders from other tabs.'],
+        [openTabsLabels.visible, 'Include folders from tabs visible in split panes.'],
+        [openTabsLabels.all, 'Include folders from all open tabs, including background tabs.']
+      ]))
       .addDropdown(dropdown => dropdown
-        .addOptions({
-          off: 'Off (active note only)',
-          visible: 'Visible tabs',
-          all: 'All open tabs'
-        })
+        .addOptions(openTabsLabels)
         .setValue(s.openTabsScope)
         .onChange(async (value) => {
           s.openTabsScope = value;
@@ -280,15 +308,16 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
     // --- Parent folder files & indicators ------------------------------------
     new obsidian.Setting(containerEl).setName('Parent folder files & indicators').setHeading();
 
+    const parentFileLabels = { hide: 'Hide', dim: 'Dim (reduced opacity)', off: 'Show normally' };
     new obsidian.Setting(containerEl)
       .setName('Files in parent folders')
-      .setDesc('How to treat files placed directly inside folders that contain subfolders (except active folders). Hide: filter them out until you click the folder. Dim: keep them visible and clickable with reduced opacity.')
+      .setDesc(describeOptions([
+        [parentFileLabels.hide, 'Hide files until you click or tap the folder.'],
+        [parentFileLabels.dim, 'Keep files visible and clickable at reduced opacity.'],
+        [parentFileLabels.off, 'Show files at full opacity.']
+      ], 'Applies to files directly inside inactive folders that contain subfolders.'))
       .addDropdown(dropdown => dropdown
-        .addOptions({
-          hide: 'Hide',
-          dim: 'Dim (reduced opacity)',
-          off: 'Show normally'
-        })
+        .addOptions(parentFileLabels)
         .setValue(s.parentFileMode)
         .onChange(async (value) => {
           s.parentFileMode = value;
