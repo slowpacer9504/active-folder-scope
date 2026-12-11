@@ -1089,6 +1089,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
       let anyExpanded = true;
       if (refold) {
+        if (effectiveMode === 'hide' && !foreignFilter) state.revealed.clear();
         const key = this.getExplorerKey(view);
         if (key && !Array.isArray(snapshots[key])) {
           snapshots[key] = this.folderItemsOf(view).filter(item => !item.collapsed).map(item => item.file.path);
@@ -1099,7 +1100,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
       if (effectiveMode === 'hide') {
         this.clearDimmed(view);
-        if (!foreignFilter) this.applyFilter(view, refold);
+        if (!foreignFilter) this.applyFilter(view);
       } else if (effectiveMode === 'dim') {
         this.clearFilter(view.tree);
         this.applyDimmed(view);
@@ -1272,7 +1273,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     }
   }
 
-  applyFilter(view, resetRevealed) {
+  applyFilter(view) {
     const { tree } = view;
     if (!this.hasTreeFilterApi(tree)) return;
 
@@ -1281,7 +1282,6 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     if (tree.filter && !this.isFilterActive(tree)) return;
 
     const state = this.getTreeState(tree, view);
-    if (resetRevealed) state.revealed.clear();
 
     if (tree.filter === state.filterFn) {
       tree.applySearchFilter();
@@ -1740,6 +1740,17 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
             if (plugin.handleFolderClick(this, evt)) return;
             return original.call(this, evt);
           }));
+          if (typeof proto.setCollapsed === 'function') {
+            this.register(patchMethod(proto, 'setCollapsed', original => function (collapsed, ...rest) {
+              const wasExpanded = !this.collapsed;
+              const result = original.call(this, collapsed, ...rest);
+              if (collapsed && wasExpanded && this.collapsed && plugin.isFilterActive(this.view.tree)) {
+                const state = plugin.treeStates.get(this.view.tree);
+                if (state.revealed.delete(this.file.path)) plugin.refreshFilter(this.view);
+              }
+              return result;
+            }));
+          }
         }
       }
     }
