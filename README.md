@@ -69,7 +69,7 @@ You can assign hotkeys to these and the commands above under **Settings → Hotk
 
 ## Requirements and manual installation
 
-Requires Obsidian 1.15.1 or later. Tested with Obsidian 1.15.1 on Mac and iPhone.
+Tested with Obsidian 1.15.1 on Mac and iPhone.
 
 To install manually, download `main.js`, `manifest.json`, and `styles.css` from [the latest release](https://github.com/slowpacer9504/active-folder-scope/releases/latest) into `.obsidian/plugins/active-folder-scope/` in your vault. Then reload Obsidian and enable the plugin.
 
