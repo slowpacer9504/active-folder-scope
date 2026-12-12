@@ -24,8 +24,10 @@ class TFolder extends TAbstractFile {
 class TFile extends TAbstractFile {
   get extension() { return this.name.split('.').pop(); }
 }
+const loadedPlugins = new Set();
 class Plugin {
   constructor(app) {
+    loadedPlugins.add(this);
     this.app = app;
     this.cleanups = [];
     this.events = [];
@@ -37,12 +39,32 @@ class Plugin {
   addSettingTab() {}
   async loadData() { return this.data; }
   async saveData(data) { this.data = structuredClone(data); }
+  /** Same order as Obsidian: registered cleanups (last first), then onunload. */
+  unload() {
+    if (!loadedPlugins.delete(this)) return;
+    while (this.cleanups.length) this.cleanups.pop()();
+    this.onunload();
+  }
+}
+// FolderItem is shared, so a plugin left loaded would keep its patches on the next test's folders
+test.afterEach(() => { for (const plugin of [...loadedPlugins]) plugin.unload(); });
+
+const notices = [];
+const menuTitles = [];
+class Menu {
+  addItem(build) {
+    const item = { setTitle(title) { menuTitles.push(title); return item; } };
+    for (const name of ['setIcon', 'setChecked', 'onClick']) item[name] = () => item;
+    build(item);
+  }
+  addSeparator() {}
+  showAtMouseEvent() {}
 }
 
 const obsidian = {
   TFile, TFolder, Plugin,
-  PluginSettingTab: class {}, FuzzySuggestModal: class {}, Setting: class {}, Menu: class {},
-  Notice: class {}, setIcon() {}
+  PluginSettingTab: class {}, FuzzySuggestModal: class {}, Setting: class {}, Menu,
+  Notice: class { constructor(message) { notices.push(message); } }, setIcon() {}
 };
 const load = Module._load;
 Module._load = function (id, ...rest) {
@@ -169,7 +191,7 @@ async function setup(settings = {}) {
       .map(item => item.file.path),
     /** Disables the plugin and enables it again with the data it left on disk. */
     async reload(whileDisabled = () => {}) {
-      ctx.plugin.onunload();
+      ctx.plugin.unload();
       const data = structuredClone(ctx.plugin.data);
       whileDisabled();
       ctx.plugin = new ActiveFolderScope(app);
@@ -178,6 +200,16 @@ async function setup(settings = {}) {
       ctx.plugin.debouncedSync.cancel();
       ctx.plugin.requestResync.cancel();
       ctx.plugin.syncScope(true);
+    },
+    /** Opens a note without running the debounced sync yet. */
+    switchNote(path) {
+      active = find(path);
+      handlers['file-open'](active);
+    },
+    menuTitles() {
+      menuTitles.length = 0;
+      ctx.plugin.showButtonMenu({});
+      return [...menuTitles];
     },
     open(path) {
       active = path ? find(path) : null;
@@ -426,7 +458,7 @@ test('unloading during initial loadData does not throw or register listeners aft
   plugin.loadData = () => new Promise(r => { resolveLoad = r; });
 
   const loadPromise = plugin.onload();
-  assert.doesNotThrow(() => plugin.onunload());
+  assert.doesNotThrow(() => plugin.unload());
   resolveLoad({ scopeEnabled: true });
   await loadPromise;
   assert.equal(plugin.events.length, 0);
@@ -448,7 +480,7 @@ test('closing explorers cleans up per-tree patches and onunload restores active 
   }
   assert.equal(t.plugin.cleanups.length, baseCleanups);
 
-  t.plugin.onunload();
+  t.plugin.unload();
   assert.equal(t.view.tree.filter, null);
   assert.equal(t.plugin.treePatchUninstallers.size, 0);
 });
@@ -467,7 +499,7 @@ test('unloading restores the previous folders, even during a search, without tou
     }
     const data = structuredClone(t.plugin.data);
 
-    t.plugin.onunload();
+    t.plugin.unload();
     assert.deepEqual(t.openFolders(), ['Library']);
     assert.deepEqual(savedFolds, ['Library'], 'Obsidian stores the restored folds right away');
     assert.deepEqual(t.plugin.data, data);
@@ -627,15 +659,125 @@ test('folder rules resolve conflicts, deduplicate on rename, and reflect active-
   assert.deepEqual(t.plugin.settings.alwaysExpandFolders, ['Archive']);
 });
 
-test('legacy settings migrate cleanly and native Collapse All turns off scope mode', async () => {
-  const t = await setup({ autoApplyOnFileOpen: true, hideParentFolderFiles: false });
-  assert.equal(t.plugin.settings.scopeEnabled, true);
-  assert.equal(t.plugin.settings.parentFileMode, 'off');
-  assert.equal('autoApplyOnFileOpen' in t.plugin.settings, false);
-  assert.equal('hideParentFolderFiles' in t.plugin.settings, false);
-
+test('native Collapse All turns off scope mode', async () => {
+  const t = await setup();
   t.open(ATLAS);
+  await t.plugin.enableScope();
   t.view.tree.setCollapseAll(true);
   assert.equal(t.plugin.settings.scopeEnabled, false);
   assert.equal(t.plugin.settings.foldSnapshot, null);
+});
+
+test('a folder renamed onto the path of a deleted folder keeps its own rule', async () => {
+  const t = await setup({ expandMode: 'path', recentFolderCount: 0, alwaysExpandFolders: ['Inbox'], alwaysCollapseFolders: ['Archive'] });
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.move('Inbox', '/', 'Archive');
+  t.plugin.syncScope(true);
+  assert.deepEqual(t.plugin.settings.alwaysExpandFolders, ['Archive']);
+  assert.deepEqual(t.plugin.settings.alwaysCollapseFolders, []);
+  assert.equal(t.item('Archive').collapsed, false);
+  assert.equal(t.plugin.getFolderIndicator('Archive').kind, 'rule-expand');
+});
+
+test('saved rules that contradict each other are reduced to the one that decides the folds', async () => {
+  const t = await setup({
+    alwaysExpandFolders: ['Inbox', 'Library'],
+    alwaysShowFilesFolders: ['Projects'],
+    alwaysCollapseFolders: ['Inbox', 'Projects']
+  });
+  assert.deepEqual(t.plugin.settings.alwaysCollapseFolders, ['Inbox']);
+  assert.deepEqual(t.plugin.settings.alwaysExpandFolders, ['Library']);
+  assert.deepEqual(t.plugin.settings.alwaysShowFilesFolders, ['Projects']);
+});
+
+test('an always expand rule stops opening parent folders once its folder is deleted', async () => {
+  const t = await setup({ expandMode: 'path', recentFolderCount: 0, alwaysExpandFolders: ['Library/Reference'] });
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  assert.equal(t.item('Library').collapsed, false);
+  t.remove('Library/Reference');
+  t.plugin.syncScope(true);
+  assert.equal(t.item('Library').collapsed, true);
+  assert.deepEqual(t.plugin.settings.alwaysExpandFolders, ['Library/Reference'], 'the rule itself is kept');
+});
+
+test('an expand mode chosen during a search applies when the search ends', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  assert.equal(t.item('Library').collapsed, false);
+
+  t.view.searchQuery = 'atlas';
+  t.view.tree.setSearchFilter(() => true);
+  await t.plugin.setExpandMode('path');
+  assert.equal(t.item('Library').collapsed, false, 'the search results stay as they are');
+
+  t.view.searchQuery = '';
+  t.view.tree.setSearchFilter(null);
+  t.sync();
+  assert.equal(t.item('Library').collapsed, true);
+});
+
+test('renaming another folder does not swallow a note switch that is still pending', async () => {
+  const t = await setup({ expandMode: 'path', recentFolderCount: 0 });
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+
+  t.switchNote(HARBOR);
+  t.move('Inbox', '/', 'Inbox 2');
+  assert.equal(t.item('Projects/Atlas').collapsed, true);
+  assert.equal(t.item('Projects/Harbor').collapsed, false);
+});
+
+test('a startup retry leaves folders alone once the explorer has been synced', async () => {
+  const t = await setup({ expandMode: 'path' });
+  t.open(ATLAS);
+  t.view.ready = false;
+  await t.plugin.enableScope();
+  assert.ok(t.plugin.initRetryTimer, 'a retry is scheduled');
+
+  t.view.ready = true;
+  t.sync();
+  assert.equal(t.item('Projects/Atlas').collapsed, false);
+  t.item('Inbox').setCollapsed(false);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(t.item('Inbox').collapsed, false);
+});
+
+test('a startup retry applies the scope when nothing else did', async () => {
+  const t = await setup({ expandMode: 'path' });
+  t.open(ATLAS);
+  t.view.ready = false;
+  await t.plugin.enableScope();
+  t.view.ready = true;
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.equal(t.item('Projects/Atlas').collapsed, false);
+});
+
+test('falls back to Dim with one notice on versions without the tree filter API', async () => {
+  const t = await setup();
+  delete t.view.tree.setSearchFilter;
+  delete t.view.tree.applySearchFilter;
+  notices.length = 0;
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.plugin.syncScope(true);
+  assert.equal(notices.filter(message => message.includes('Dim mode')).length, 1);
+
+  const dimmed = path => t.item(path).selfEl.classes.has('afs-dimmed-file');
+  assert.equal(dimmed('Library/Reading list.md'), true);
+  assert.equal(dimmed(ATLAS), false);
+
+  // Nothing is hidden, so the toolbar menu must not offer to reveal files
+  assert.equal(t.menuTitles().includes('Reveal hidden files'), false);
+  await t.plugin.disableScope(true);
+  assert.equal(dimmed('Library/Reading list.md'), false);
+});
+
+test('the toolbar menu offers to reveal files while the filter hides them', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  assert.equal(t.menuTitles().includes('Reveal hidden files'), true);
 });

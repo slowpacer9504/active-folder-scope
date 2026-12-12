@@ -16,10 +16,16 @@ const DEFAULT_SETTINGS = {
   alwaysExpandFolders: [],
   alwaysCollapseFolders: [],
   alwaysShowFilesFolders: [],
-  foldSnapshot: null          // per-explorer map { [leafId]: string[] } (legacy string[] also supported)
+  foldSnapshot: null          // per-explorer map { [leafId]: string[] }
 };
 
 const RULE_KEYS = ['alwaysExpandFolders', 'alwaysCollapseFolders', 'alwaysShowFilesFolders'];
+/** "Always collapse" contradicts the other two rules, so a folder never has both. */
+const CONFLICTING_RULES = {
+  alwaysExpandFolders: ['alwaysCollapseFolders'],
+  alwaysShowFilesFolders: ['alwaysCollapseFolders'],
+  alwaysCollapseFolders: ['alwaysExpandFolders', 'alwaysShowFilesFolders']
+};
 const EXPAND_MODES = ['all', 'depth', 'path'];
 const EXPAND_MODE_LABELS = {
   all: 'Full tree',
@@ -145,9 +151,6 @@ function sanitizePathList(list) {
 }
 
 function sanitizeSnapshot(raw) {
-  if (Array.isArray(raw)) {
-    return sanitizePathList(raw);
-  }
   if (raw && typeof raw === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(raw)) {
@@ -160,9 +163,16 @@ function sanitizeSnapshot(raw) {
 
 /** Forgets the snapshots of explorers restored on unload: their folders may have changed since. */
 function dropSnapshots(snapshot, keys) {
-  if (!snapshot || Array.isArray(snapshot)) return null;
+  if (!snapshot) return null;
   const remaining = Object.entries(snapshot).filter(([key]) => !keys.includes(key));
   return remaining.length ? Object.fromEntries(remaining) : null;
+}
+
+/** Identifies a folder set; explorers re-fold only when it changes. */
+function scopeKey({ visible, overridePath, widenedRoot }) {
+  return [...visible].sort().join('\n') +
+    (overridePath ? `\n@${overridePath}` : '') +
+    (widenedRoot ? `\n^${widenedRoot}` : '');
 }
 
 /** Maps a path inside a renamed folder to its new location. */
@@ -472,7 +482,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     this.filterApiWarned = false;
     this.settings = Object.assign({}, DEFAULT_SETTINGS);
 
-    // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey, pendingFolds, activeFile, activeFolder, hasDimmed }
+    // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey, pendingFolds, activeFile, activeFolder, hasDimmed, renameSyncPending }
     this.treeStates = new WeakMap();
     this.folderStructure = new WeakMap();
     this.treePatchUninstallers = new Map();
@@ -493,10 +503,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       focusPath: null,
       recentSet: new Set(),
       tabSet: new Set(),
-      ruleShowSet: new Set(),
       ruleShowPaths: new Set(),
       widenedSet: new Set(),
       visible: new Set(),
+      overridePath: null,
+      widenedRoot: null,
       key: ''
     };
 
@@ -672,32 +683,15 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
   async loadSettings() {
     const raw = await this.loadData();
     if (this.unloaded) return;
-    const data = Object.assign({}, raw);
-    let migrated = false;
-
-    // 1.2.x migration: autoApplyOnFileOpen -> scopeEnabled
-    if (data.scopeEnabled === undefined && typeof data.autoApplyOnFileOpen === 'boolean') {
-      data.scopeEnabled = data.autoApplyOnFileOpen;
-      migrated = true;
-    }
-    if ('autoApplyOnFileOpen' in data) {
-      delete data.autoApplyOnFileOpen;
-      migrated = true;
-    }
-    // 1.3.x migration: hideParentFolderFiles -> parentFileMode
-    if (data.parentFileMode === undefined && typeof data.hideParentFolderFiles === 'boolean') {
-      data.parentFileMode = data.hideParentFolderFiles ? 'hide' : 'off';
-      migrated = true;
-    }
-    if ('hideParentFolderFiles' in data) {
-      delete data.hideParentFolderFiles;
-      migrated = true;
-    }
-
-    const settings = Object.assign({}, DEFAULT_SETTINGS, data);
+    const settings = Object.assign({}, DEFAULT_SETTINGS, raw);
     for (const key of RULE_KEYS) {
       settings[key] = sanitizePathList(settings[key]);
     }
+    // Contradicting rules saved by 1.4.9 or older: keep the one that decided the folds
+    settings.alwaysCollapseFolders = settings.alwaysCollapseFolders
+      .filter(p => !settings.alwaysShowFilesFolders.includes(p));
+    settings.alwaysExpandFolders = settings.alwaysExpandFolders
+      .filter(p => !settings.alwaysCollapseFolders.includes(p));
     if (!EXPAND_MODES.includes(settings.expandMode)) settings.expandMode = DEFAULT_SETTINGS.expandMode;
     if (!OPEN_TABS_MODES.includes(settings.openTabsScope)) settings.openTabsScope = DEFAULT_SETTINGS.openTabsScope;
     if (!PARENT_FILE_MODES.includes(settings.parentFileMode)) settings.parentFileMode = DEFAULT_SETTINGS.parentFileMode;
@@ -708,8 +702,10 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     if (Array.isArray(restored)) settings.foldSnapshot = dropSnapshots(settings.foldSnapshot, restored);
     this.settings = settings;
 
-    if (migrated || restored) await this.saveSettings();
-    if (restored) this.app.saveLocalStorage(RESTORED_KEY, null);
+    if (restored) {
+      await this.saveSettings();
+      this.app.saveLocalStorage(RESTORED_KEY, null);
+    }
   }
 
   saveSettings() {
@@ -875,21 +871,10 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     new obsidian.Notice(`Active Folder Scope: expand mode → ${label}`);
   }
 
-  getFoldSnapshots() {
-    const { foldSnapshot } = this.settings;
-    if (!Array.isArray(foldSnapshot)) return { ...foldSnapshot };
-    const snapshots = {};
-    for (const view of this.getExplorerViews()) {
-      const key = this.getExplorerKey(view);
-      if (key) snapshots[key] = foldSnapshot;
-    }
-    return snapshots;
-  }
-
   restorePendingFolds() {
-    const snapshot = this.settings.foldSnapshot;
-    if (!snapshot || this.settings.scopeEnabled || this.app.workspace.layoutReady === false) return false;
-    const snapshots = this.getFoldSnapshots();
+    const { foldSnapshot, scopeEnabled } = this.settings;
+    if (!foldSnapshot || scopeEnabled || this.app.workspace.layoutReady === false) return false;
+    const snapshots = { ...foldSnapshot };
     const liveKeys = new Set(this.getExplorerLeaves().map(leaf => leaf.id));
     let changed = false;
     for (const key of Object.keys(snapshots)) {
@@ -933,8 +918,8 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
    * mode resumes when the plugin is enabled again. RESTORED_KEY then marks the snapshot as outdated.
    */
   restoreFoldsOnUnload() {
-    if (!this.settings.foldSnapshot || this.app.workspace.layoutReady === false) return;
-    const snapshots = this.getFoldSnapshots();
+    const snapshots = this.settings.foldSnapshot;
+    if (!snapshots || this.app.workspace.layoutReady === false) return;
     const restored = [];
     for (const view of this.getExplorerViews()) {
       // A search only filters the tree, so its folders can be restored too
@@ -1011,7 +996,6 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     const focusPath = this.focusPath;
     const recentSet = new Set();
     const tabSet = new Set();
-    const ruleShowSet = new Set();
     const ruleShowPaths = new Set();
     const widenedSet = new Set();
     const visible = new Set();
@@ -1032,7 +1016,6 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     }
     for (const path of settings.alwaysShowFilesFolders) {
       if (!this.folderExists(path)) continue;
-      ruleShowSet.add(path);
       visible.add(path);
       for (let ancestor = path; ancestor !== '/'; ancestor = parentPathOfPath(ancestor)) {
         ruleShowPaths.add(ancestor);
@@ -1057,10 +1040,13 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     // The focused folder only changes folds by itself when it overrides an "always collapse" rule
     const focusOverridesRule = Boolean(focusPath) &&
       settings.alwaysCollapseFolders.some(rule => isSameOrAncestor(rule, focusPath));
-    const key = [...visible].sort().join('\n') +
-      (focusOverridesRule ? `\n@${focusPath}` : '') +
-      (this.widenedRoot ? `\n^${this.widenedRoot}` : '');
-    return { focusPath, recentSet, tabSet, ruleShowSet, ruleShowPaths, widenedSet, visible, key };
+    const scope = {
+      focusPath, recentSet, tabSet, ruleShowPaths, widenedSet, visible,
+      overridePath: focusOverridesRule ? focusPath : null,
+      widenedRoot: this.widenedRoot
+    };
+    scope.key = scopeKey(scope);
+    return scope;
   }
 
   shouldExpandFolder(folder, ctx) {
@@ -1087,7 +1073,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       visible: scope.visible,
       ruleShowPaths: scope.ruleShowPaths,
       collapse: new Set(settings.alwaysCollapseFolders),
-      expand: settings.alwaysExpandFolders,
+      expand: settings.alwaysExpandFolders.filter(path => this.folderExists(path)),
       mode: settings.expandMode,
       depth: settings.expandDepth
     };
@@ -1174,6 +1160,12 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
     const allViews = this.getExplorerViews();
     const readyViews = allViews.filter(view => !view.searchQuery && view.ready !== false);
+    if (force) {
+      // Explorers skipped now (searching or not ready) re-fold on their next sync
+      for (const view of allViews) {
+        if (!readyViews.includes(view)) this.getTreeState(view.tree, view).lastAppliedKey = undefined;
+      }
+    }
     if (readyViews.length === 0) {
       // Startup deferred explorer views may not be ready yet: retry briefly
       const hasPending = this.getExplorerLeaves().length > 0 && allViews.every(v => !v.searchQuery);
@@ -1181,20 +1173,22 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         this.initRetries++;
         this.initRetryTimer = setTimeout(() => {
           this.initRetryTimer = null;
-          if (!this.unloaded && this.settings.scopeEnabled) {
-            this.injectExplorerButtons();
-            this.installExplorerPatches();
-            this.syncScope(true);
-          }
+          if (this.unloaded || !this.settings.scopeEnabled) return;
+          this.injectExplorerButtons();
+          this.syncScope(true);
         }, 250);
       }
       return;
     }
     this.initRetries = 0;
+    if (this.initRetryTimer) {
+      clearTimeout(this.initRetryTimer);
+      this.initRetryTimer = null;
+    }
 
     const mode = this.settings.parentFileMode;
     const activeFile = this.app.workspace.getActiveFile();
-    const snapshots = this.getFoldSnapshots();
+    const snapshots = { ...this.settings.foldSnapshot };
     let captured = false;
 
     for (const view of readyViews) {
@@ -1265,7 +1259,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       state.renameSyncPending = false;
       this.updateFolderMeta(view);
     }
-    if (captured || Array.isArray(this.settings.foldSnapshot)) {
+    if (captured) {
       this.settings.foldSnapshot = snapshots;
       return this.saveSettings();
     }
@@ -1382,7 +1376,8 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         pendingFolds: new Map(),
         activeFile: null,
         activeFolder: null,
-        hasDimmed: false
+        hasDimmed: false,
+        renameSyncPending: false
       };
       state.filterFn = (item) => this.shouldShowItem(item, state);
       this.treeStates.set(tree, state);
@@ -1396,7 +1391,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     return Boolean(state && tree.filter === state.filterFn);
   }
 
-  /** Returns false only for files placed directly inside a folder containing subfolders. */
+  /** False for files hidden by scope mode: those directly in a folder with subfolders, or in the vault root if set. */
   shouldShowParentFile(file, state) {
     const parent = file && file.parent;
     if (!parent) return true;
@@ -1466,15 +1461,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
   }
 
   applyDimmed(view) {
-    const mode = this.settings.parentFileMode;
-    const active = this.settings.scopeEnabled && !view.searchQuery &&
-      (mode === 'dim' || (mode === 'hide' && !this.hasTreeFilterApi(view.tree)));
     const state = this.getTreeState(view.tree, view);
-    if (!active && !state.hasDimmed) return;
     let anyDimmed = false;
     for (const item of Object.values(view.fileItems)) {
       if (!item || !(item.file instanceof obsidian.TFile) || !item.selfEl) continue;
-      const shouldDim = active && this.isFileDisplayed(item.file, view) && !this.shouldShowParentFile(item.file, null);
+      const shouldDim = this.isFileDisplayed(item.file, view) && !this.shouldShowParentFile(item.file, null);
       if (shouldDim) anyDimmed = true;
       item.selfEl.toggleClass(DIMMED_CLS, shouldDim);
     }
@@ -1613,20 +1604,16 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     return count;
   }
 
-  getFolderIndicator(path, ruleSets) {
+  getFolderIndicator(path) {
     const { settings, scope } = this;
-    const showSet = ruleSets ? ruleSets.show : settings.alwaysShowFilesFolders;
-    const expandSet = ruleSets ? ruleSets.expand : settings.alwaysExpandFolders;
-    const collapseSet = ruleSets ? ruleSets.collapse : settings.alwaysCollapseFolders;
-    const has = (col, val) => (col instanceof Set ? col.has(val) : col.includes(val));
 
-    if (has(showSet, path)) {
+    if (settings.alwaysShowFilesFolders.includes(path)) {
       return { kind: 'rule-show', icon: 'pin', label: 'Scope rule: always show files' };
     }
-    if (has(expandSet, path)) {
+    if (settings.alwaysExpandFolders.includes(path)) {
       return { kind: 'rule-expand', icon: 'folder-open', label: 'Scope rule: always expand' };
     }
-    if (has(collapseSet, path)) {
+    if (settings.alwaysCollapseFolders.includes(path)) {
       if (scope.focusPath && isSameOrAncestor(path, scope.focusPath)) {
         return { kind: 'focus-override', icon: 'folder-open', label: 'Kept open to reach the active note' };
       }
@@ -1700,15 +1687,10 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     const showIndicators = scopeOn && this.settings.showScopeIndicators;
     const showFolderBadge = filterActive && this.settings.showHiddenBadges;
     const showRootBadge = filterActive && this.settings.showRootBadge;
-    const ruleSets = showIndicators ? {
-      show: new Set(this.settings.alwaysShowFilesFolders),
-      expand: new Set(this.settings.alwaysExpandFolders),
-      collapse: new Set(this.settings.alwaysCollapseFolders)
-    } : null;
 
     for (const item of this.folderItemsOf(view)) {
       if (!item.selfEl) continue;
-      const indicator = showIndicators ? this.getFolderIndicator(item.file.path, ruleSets) : null;
+      const indicator = showIndicators ? this.getFolderIndicator(item.file.path) : null;
       const hiddenCount = showFolderBadge ? this.countHiddenFiles(item.file, state, view) : 0;
       this.setFolderMeta(item, indicator, hiddenCount);
     }
@@ -1767,11 +1749,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     if (!path) return;
     const s = this.settings;
     if (!s[key].includes(path)) s[key] = [...s[key], path];
-    // "Always collapse" contradicts the other two rules
-    const conflicts = key === 'alwaysCollapseFolders'
-      ? ['alwaysExpandFolders', 'alwaysShowFilesFolders']
-      : ['alwaysCollapseFolders'];
-    for (const other of conflicts) s[other] = s[other].filter(p => p !== path);
+    for (const other of CONFLICTING_RULES[key]) s[other] = s[other].filter(p => p !== path);
     await this.saveSettings();
     if (s.scopeEnabled) this.syncScope(true);
   }
@@ -1807,7 +1785,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
   /** Keeps rules, recent folders, widened root, revealed folders, last-opened map and saved folds pointing at a renamed folder. */
   remapPaths(oldPath, newPath, { inPlaceRename = false } = {}) {
     const s = this.settings;
-    const prevKey = this.scope.key;
+    const prevScope = this.scope;
     const hadTargetRule = RULE_KEYS.some(key =>
       s[key].some(p => isSameOrAncestor(p, newPath) || isSameOrAncestor(newPath, p))
     );
@@ -1821,14 +1799,16 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       if (next.length !== list.length || next.some((p, i) => p !== list[i])) changed = true;
       return next;
     };
+    const movedRules = RULE_KEYS.map(key => [
+      key,
+      s[key].filter(p => isSameOrAncestor(oldPath, p)).map(p => remapPath(p, oldPath, newPath))
+    ]);
     for (const key of RULE_KEYS) s[key] = remapList(s[key]);
-    if (Array.isArray(s.foldSnapshot)) {
-      s.foldSnapshot = remapList(s.foldSnapshot);
-    } else if (s.foldSnapshot && typeof s.foldSnapshot === 'object') {
-      for (const k of Object.keys(s.foldSnapshot)) {
-        if (Array.isArray(s.foldSnapshot[k])) s.foldSnapshot[k] = remapList(s.foldSnapshot[k]);
-      }
+    // Rules left behind by a deleted folder at the new path give way to the renamed folder's own rules
+    for (const [key, moved] of movedRules) {
+      for (const other of CONFLICTING_RULES[key]) s[other] = s[other].filter(p => !moved.includes(p));
     }
+    for (const key of Object.keys(s.foldSnapshot || {})) s.foldSnapshot[key] = remapList(s.foldSnapshot[key]);
     this.recentFolders = [...new Set(this.recentFolders.map(p => remapPath(p, oldPath, newPath)))];
     if (this.focusPath) this.focusPath = remapPath(this.focusPath, oldPath, newPath);
     if (this.widenedRoot) this.widenedRoot = remapPath(this.widenedRoot, oldPath, newPath);
@@ -1851,10 +1831,17 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     // Renaming a folder in place keeps the tree structure identical; keep manual folds and scroll
     if (inPlaceRename && !hadTargetRule && this.settings.scopeEnabled) {
       const nextScope = this.computeScope();
-      for (const view of views) {
-        const state = this.treeStates.get(view.tree);
-        if (state && state.lastAppliedKey === prevKey) {
-          state.lastAppliedKey = nextScope.key;
+      const remap = path => remapPath(path, oldPath, newPath);
+      const renamedKey = scopeKey({
+        visible: [...prevScope.visible].map(remap),
+        overridePath: remap(prevScope.overridePath),
+        widenedRoot: remap(prevScope.widenedRoot)
+      });
+      // Any other difference is a change still waiting for its sync, which must re-fold the tree
+      if (renamedKey === nextScope.key) {
+        for (const view of views) {
+          const state = this.treeStates.get(view.tree);
+          if (state && state.lastAppliedKey === prevScope.key) state.lastAppliedKey = nextScope.key;
         }
       }
       this.scope = nextScope;
@@ -1872,7 +1859,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       this.disableScope(false);
     } else {
       this.clearFilter(view.tree);
-      const snapshots = this.getFoldSnapshots();
+      const snapshots = { ...this.settings.foldSnapshot };
       const key = this.getExplorerKey(view);
       if (Array.isArray(snapshots[key])) {
         delete snapshots[key];
@@ -2044,7 +2031,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         .setTitle('Turn off and keep current folders')
         .setIcon('folder-open')
         .onClick(() => this.disableScope(false)));
-      if (s.parentFileMode === 'hide') {
+      if (this.getExplorerViews().some(view => this.isFilterActive(view.tree))) {
         menu.addItem(item => item
           .setTitle('Reveal hidden files')
           .setIcon('eye')
