@@ -104,6 +104,8 @@ async function setup(settings = {}) {
   const { view, scrolls } = primary;
   let active = null;
 
+  const storage = new Map();
+
   const all = (folder = root) => [folder, ...folder.children.flatMap(c => c instanceof TFolder ? all(c) : [c])];
   const find = path => all().find(f => f.path === path) || null;
   const populateView = targetView => {
@@ -131,6 +133,8 @@ async function setup(settings = {}) {
   };
   const on = (name, fn) => { handlers[name] = fn; return { name, fn }; };
   const app = {
+    loadLocalStorage: key => storage.get(key) ?? null,
+    saveLocalStorage: (key, value) => { if (value === null) storage.delete(key); else storage.set(key, value); },
     vault: { on, getRoot: () => root, getAbstractFileByPath: find, getAllLoadedFiles: () => all() },
     workspace: {
       on,
@@ -160,6 +164,21 @@ async function setup(settings = {}) {
   const ctx = {
     plugin, app, view, scrolls, find, sync, handlers, leaves,
     item: path => view.fileItems[path],
+    openFolders: () => Object.values(view.fileItems)
+      .filter(item => item instanceof FolderItem && item.file.parent && !item.collapsed)
+      .map(item => item.file.path),
+    /** Disables the plugin and enables it again with the data it left on disk. */
+    async reload(whileDisabled = () => {}) {
+      ctx.plugin.onunload();
+      const data = structuredClone(ctx.plugin.data);
+      whileDisabled();
+      ctx.plugin = new ActiveFolderScope(app);
+      ctx.plugin.data = data;
+      await ctx.plugin.onload();
+      ctx.plugin.debouncedSync.cancel();
+      ctx.plugin.requestResync.cancel();
+      ctx.plugin.syncScope(true);
+    },
     open(path) {
       active = path ? find(path) : null;
       handlers['file-open'](active);
@@ -432,6 +451,77 @@ test('closing explorers cleans up per-tree patches and onunload restores active 
   t.plugin.onunload();
   assert.equal(t.view.tree.filter, null);
   assert.equal(t.plugin.treePatchUninstallers.size, 0);
+});
+
+test('unloading restores the previous folders, even during a search, without touching saved data', async () => {
+  for (const searching of [false, true]) {
+    const t = await setup();
+    t.item('Library').setCollapsed(false);
+    t.open(ATLAS);
+    await t.plugin.enableScope();
+    let savedFolds = null;
+    t.view.tree.saveFolds = () => { savedFolds = t.openFolders(); };
+    if (searching) {
+      t.view.searchQuery = { query: 'atlas' };
+      t.view.tree.setSearchFilter(() => true);
+    }
+    const data = structuredClone(t.plugin.data);
+
+    t.plugin.onunload();
+    assert.deepEqual(t.openFolders(), ['Library']);
+    assert.deepEqual(savedFolds, ['Library'], 'Obsidian stores the restored folds right away');
+    assert.deepEqual(t.plugin.data, data);
+    await t.plugin.settingsWrite;
+    assert.equal(t.plugin.data.scopeEnabled, true, 'scope mode resumes when the plugin is enabled again');
+  }
+});
+
+test('unloading restores folders still waiting for a search to end', async () => {
+  const t = await setup();
+  t.item('Library').setCollapsed(false);
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.view.searchQuery = { query: 'atlas' };
+  t.view.tree.setSearchFilter(() => true);
+  await t.plugin.disableScope(true);
+  assert.equal(t.item('Projects/Atlas').collapsed, false);
+
+  t.view.searchQuery = null;
+  t.view.tree.filter = null;
+  await t.reload();
+  assert.deepEqual(t.openFolders(), ['Library']);
+  assert.equal(t.plugin.data.foldSnapshot, null, 'the used snapshot cannot come back after a restart');
+});
+
+test('enabling again remembers the folders as they were left while disabled', async () => {
+  const t = await setup();
+  t.item('Library').setCollapsed(false);
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+
+  await t.reload(() => {
+    t.item('Library').setCollapsed(true);
+    t.item('Inbox').setCollapsed(false);
+  });
+  assert.equal(t.item('Projects/Atlas').collapsed, false, 'scope mode resumes');
+  await t.plugin.disableScope(true);
+  assert.deepEqual(t.openFolders(), ['Inbox']);
+});
+
+test('keeps the remembered folders when the app restarts or an older version left the tree folded', async () => {
+  const t = await setup();
+  t.item('Library').setCollapsed(false);
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+
+  // No restore happened before this load, so the tree still shows the scope's folds
+  const next = new ActiveFolderScope(t.app);
+  next.data = structuredClone(t.plugin.data);
+  await next.onload();
+  next.requestResync.cancel();
+  next.syncScope(true);
+  await next.disableScope(true);
+  assert.deepEqual(t.openFolders(), ['Library']);
 });
 
 test('clearing explorer search restores filter without losing manual folds or revealed files', async () => {

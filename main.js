@@ -35,6 +35,8 @@ const META_CLS = 'afs-folder-meta';
 const BADGE_CLS = 'afs-hidden-badge';
 const INDICATOR_CLS = 'afs-state-indicator';
 const DIMMED_CLS = 'afs-dimmed-file';
+/** Local storage key: explorers (leaf ids) whose folders were restored when the plugin was last unloaded. */
+const RESTORED_KEY = 'active-folder-scope-restored';
 
 function debounce(fn, wait = 80) {
   let timeoutId = null;
@@ -154,6 +156,13 @@ function sanitizeSnapshot(raw) {
     return Object.keys(out).length > 0 ? out : null;
   }
   return null;
+}
+
+/** Forgets the snapshots of explorers restored on unload: their folders may have changed since. */
+function dropSnapshots(snapshot, keys) {
+  if (!snapshot || Array.isArray(snapshot)) return null;
+  const remaining = Object.entries(snapshot).filter(([key]) => !keys.includes(key));
+  return remaining.length ? Object.fromEntries(remaining) : null;
 }
 
 /** Maps a path inside a renamed folder to its new location. */
@@ -654,6 +663,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     this.clearAllFilters();
     this.clearAllDimmed();
     this.clearAllFolderMeta();
+    this.restoreFoldsOnUnload();
     this.removeAllExplorerButtons();
     this.uninstallAllTreePatches();
     // Prototype-level method patches are removed by the uninstallers registered via this.register()
@@ -661,6 +671,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
   async loadSettings() {
     const raw = await this.loadData();
+    if (this.unloaded) return;
     const data = Object.assign({}, raw);
     let migrated = false;
 
@@ -693,9 +704,12 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     settings.expandDepth = clampInt(settings.expandDepth, 1, 6, DEFAULT_SETTINGS.expandDepth);
     settings.recentFolderCount = clampInt(settings.recentFolderCount, 0, 5, DEFAULT_SETTINGS.recentFolderCount);
     settings.foldSnapshot = sanitizeSnapshot(settings.foldSnapshot);
+    const restored = this.app.loadLocalStorage(RESTORED_KEY);
+    if (Array.isArray(restored)) settings.foldSnapshot = dropSnapshots(settings.foldSnapshot, restored);
     this.settings = settings;
 
-    if (migrated) await this.saveSettings();
+    if (migrated || restored) await this.saveSettings();
+    if (restored) this.app.saveLocalStorage(RESTORED_KEY, null);
   }
 
   saveSettings() {
@@ -889,23 +903,50 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       const key = this.getExplorerKey(view);
       const list = snapshots[key];
       if (!Array.isArray(list)) continue;
-      const expanded = new Set(list);
-      let anyExpanded = false;
-      const items = this.folderItemsOf(view)
-        .sort((a, b) => depthOf(a.file.path) - depthOf(b.file.path));
-      for (const item of items) {
-        const collapse = !expanded.has(item.file.path);
-        if (!collapse) anyExpanded = true;
-        if (typeof item.setCollapsed === 'function' && Boolean(item.collapsed) !== collapse) {
-          item.setCollapsed(collapse, false);
-        }
-      }
+      this.restoreFolds(view, list);
       delete snapshots[key];
       changed = true;
-      this.finishTreeUpdate(view, { allCollapsed: !anyExpanded });
     }
     if (changed) this.settings.foldSnapshot = Object.keys(snapshots).length ? snapshots : null;
     return changed;
+  }
+
+  /** Opens exactly the folders in `expandedPaths` and closes the rest. */
+  restoreFolds(view, expandedPaths) {
+    const expanded = new Set(expandedPaths);
+    let anyExpanded = false;
+    const items = this.folderItemsOf(view)
+      .sort((a, b) => depthOf(a.file.path) - depthOf(b.file.path));
+    for (const item of items) {
+      const collapse = !expanded.has(item.file.path);
+      if (!collapse) anyExpanded = true;
+      if (typeof item.setCollapsed === 'function' && Boolean(item.collapsed) !== collapse) {
+        item.setCollapsed(collapse, false);
+      }
+    }
+    this.finishTreeUpdate(view, { allCollapsed: !anyExpanded });
+  }
+
+  /**
+   * Puts your folders back before the plugin goes away; uninstalling deletes the snapshot for good.
+   * Saved settings stay untouched (uninstalling removes the plugin folder right after this), so scope
+   * mode resumes when the plugin is enabled again. RESTORED_KEY then marks the snapshot as outdated.
+   */
+  restoreFoldsOnUnload() {
+    if (!this.settings.foldSnapshot || this.app.workspace.layoutReady === false) return;
+    const snapshots = this.getFoldSnapshots();
+    const restored = [];
+    for (const view of this.getExplorerViews()) {
+      // A search only filters the tree, so its folders can be restored too
+      if (view.fileBeingRenamed || view.ready === false) continue;
+      const key = this.getExplorerKey(view);
+      if (!Array.isArray(snapshots[key])) continue;
+      this.restoreFolds(view, snapshots[key]);
+      // Store the folds now, so they cannot get out of step with RESTORED_KEY
+      if (typeof view.tree.saveFolds === 'function') view.tree.saveFolds();
+      restored.push(key);
+    }
+    if (restored.length) this.app.saveLocalStorage(RESTORED_KEY, restored);
   }
 
   // ---------------------------------------------------------------------------
