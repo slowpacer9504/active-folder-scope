@@ -460,7 +460,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
     await this.loadSettings();
 
-    // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey }
+    // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey, pendingFolds, activeFile, activeFolder }
     this.treeStates = new WeakMap();
     this.folderStructure = new WeakMap();
     this.patchedCollapseTrees = new WeakSet();
@@ -573,8 +573,10 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     this.registerEvent(
       this.app.vault.on('create', (file) => {
         if (this.app.workspace.layoutReady === false) return;
-        // Creating a subfolder can turn a leaf folder into a parent folder
-        if (file instanceof obsidian.TFolder) this.invalidateAppliedKeys();
+        if (file instanceof obsidian.TFolder) {
+          this.queueFold(file, 'open');
+          this.onSubfolderAdded(file.parent);
+        }
         if (this.settings.scopeEnabled) this.debouncedSync();
       })
     );
@@ -584,7 +586,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         if (this.app.workspace.layoutReady === false) return;
         if (file instanceof obsidian.TFolder) {
           this.pruneDeletedFolder(file.path);
-          this.invalidateAppliedKeys();
+          this.onSubfolderRemoved(parentPathOfPath(file.path));
         } else if (file instanceof obsidian.TFile) {
           const parentPath = parentPathOf(file) || parentPathOfPath(file.path);
           if (this.lastFileByFolder.get(parentPath) === file.path) {
@@ -600,7 +602,10 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         if (this.app.workspace.layoutReady === false) return;
         if (file instanceof obsidian.TFolder) {
           this.remapPaths(oldPath, file.path);
-          if (parentPathOf(file) !== parentPathOfPath(oldPath)) this.invalidateAppliedKeys();
+          if (parentPathOf(file) !== parentPathOfPath(oldPath)) {
+            this.onSubfolderRemoved(parentPathOfPath(oldPath));
+            this.onSubfolderAdded(file.parent);
+          }
         } else if (file instanceof obsidian.TFile) {
           const oldParent = parentPathOfPath(oldPath);
           const newParent = parentPathOf(file);
@@ -752,6 +757,33 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       const state = this.treeStates.get(view.tree);
       if (state) state.lastAppliedKey = undefined;
     }
+  }
+
+  /**
+   * Queues a fold check for one folder in every explorer already in sync with the scope.
+   * The rest of the tree keeps the folds and scroll position you set by hand.
+   */
+  queueFold(folder, action) {
+    if (!this.settings.scopeEnabled || isRootFolder(folder)) return;
+    for (const view of this.getExplorerViews()) {
+      const state = this.treeStates.get(view.tree);
+      if (state) state.pendingFolds.set(folder, action);
+    }
+  }
+
+  /** A leaf folder that gets its first subfolder becomes a parent folder: open it if the expand mode says so. */
+  onSubfolderAdded(parent) {
+    this.folderStructure = new WeakMap();
+    if (!(parent instanceof obsidian.TFolder)) return;
+    const subfolders = parent.children.filter(child => child instanceof obsidian.TFolder);
+    if (subfolders.length === 1) this.queueFold(parent, 'open');
+  }
+
+  /** A parent folder that loses its last subfolder becomes a leaf folder: close it if it is out of scope. */
+  onSubfolderRemoved(parentPath) {
+    this.folderStructure = new WeakMap();
+    const parent = this.app.vault.getAbstractFileByPath(parentPath);
+    if (parent instanceof obsidian.TFolder && !hasSubfolders(parent)) this.queueFold(parent, 'close');
   }
 
   // ---------------------------------------------------------------------------
@@ -986,10 +1018,9 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     return true;
   }
 
-  /** Applies fold states shallow-to-deep and returns true when at least one folder stays expanded. */
-  applyFolds(view, scope) {
+  getFoldContext(scope) {
     const { settings } = this;
-    const ctx = {
+    return {
       focusPath: scope.focusPath,
       visible: scope.visible,
       ruleShowPaths: scope.ruleShowPaths,
@@ -998,6 +1029,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       mode: settings.expandMode,
       depth: settings.expandDepth
     };
+  }
+
+  /** Applies fold states shallow-to-deep and returns true when at least one folder stays expanded. */
+  applyFolds(view, scope) {
+    const ctx = this.getFoldContext(scope);
     let anyExpanded = false;
     const items = this.folderItemsOf(view)
       .sort((a, b) => depthOf(a.file.path) - depthOf(b.file.path));
@@ -1011,6 +1047,44 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     return anyExpanded;
   }
 
+  /** Applies queued folder structure changes without touching any other folder. */
+  applyPendingFolds(view, scope, state) {
+    if (state.pendingFolds.size === 0) return;
+    const ctx = this.getFoldContext(scope);
+    for (const [folder, action] of state.pendingFolds) {
+      const item = view.fileItems[folder.path];
+      if (!item || item.file !== folder || typeof item.setCollapsed !== 'function') continue;
+      const expand = this.shouldExpandFolder(folder, ctx);
+      if (action === 'open' && expand && item.collapsed) {
+        item.setCollapsed(false, false);
+      } else if (action === 'close' && !expand && !item.collapsed && !state.revealed.has(folder.path)) {
+        item.setCollapsed(true, false);
+      }
+    }
+    state.pendingFolds.clear();
+  }
+
+  /** Opens only the folders that lead to `file`. */
+  openPathTo(view, file) {
+    for (let folder = file.parent; folder && !isRootFolder(folder); folder = folder.parent) {
+      const item = view.fileItems[folder.path];
+      if (item && item.collapsed && typeof item.setCollapsed === 'function') item.setCollapsed(false, false);
+    }
+  }
+
+  scrollToFile(view, file) {
+    const { infinityScroll } = view.tree;
+    if (!file || !view.fileItems[file.path] || !infinityScroll ||
+        typeof infinityScroll.scrollIntoView !== 'function') return;
+    const doScroll = () => {
+      if (this.unloaded || view.fileBeingRenamed) return;
+      const target = view.fileItems[file.path];
+      if (target) infinityScroll.scrollIntoView(target);
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(doScroll);
+    else doScroll();
+  }
+
   finishTreeUpdate(view, { allCollapsed = false, revealFile = null } = {}) {
     const { tree } = view;
     if (typeof view.setIsAllCollapsed === 'function') view.setIsAllCollapsed(allCollapsed);
@@ -1018,22 +1092,14 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       tree.infinityScroll.invalidateAll();
     }
     if (typeof tree.requestSaveFolds === 'function') tree.requestSaveFolds();
-    if (revealFile && view.fileItems[revealFile.path] && tree.infinityScroll &&
-        typeof tree.infinityScroll.scrollIntoView === 'function') {
-      const doScroll = () => {
-        if (this.unloaded || view.fileBeingRenamed) return;
-        const target = view.fileItems[revealFile.path];
-        if (target) tree.infinityScroll.scrollIntoView(target);
-      };
-      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(doScroll);
-      else doScroll();
-    }
+    this.scrollToFile(view, revealFile);
   }
 
   /**
    * Brings every File Explorer in line with the active folder set.
    * Tracks `lastAppliedKey` per tree so multiple explorers, newly opened explorers,
-   * and folder structure changes all re-fold accurately without disturbing manual expansions.
+   * and searches all re-fold accurately without disturbing manual expansions. While the folder set
+   * stays the same, only a newly active note's path and structurally changed folders are touched.
    */
   syncScope(force) {
     if (this.unloaded || !this.settings.scopeEnabled) return;
@@ -1071,7 +1137,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       const state = this.getTreeState(view.tree, view);
       if (view.fileBeingRenamed) {
         // The tree can unmount the inline editor when its parent folds.
-        state.lastAppliedKey = undefined;
+        if (force) state.lastAppliedKey = undefined;
         state.renameSyncPending = true;
         continue;
       }
@@ -1096,6 +1162,18 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
           captured = true;
         }
         anyExpanded = this.applyFolds(view, scope);
+        state.pendingFolds.clear();
+      } else {
+        this.applyPendingFolds(view, scope, state);
+      }
+
+      // Object identity, so renaming the active note in place does not count as a new note
+      const noteChanged = Boolean(activeFile) &&
+        (state.activeFile !== activeFile || state.activeFolder !== activeFile.parent);
+      if (noteChanged) {
+        state.activeFile = activeFile;
+        state.activeFolder = activeFile.parent;
+        if (!refold) this.openPathTo(view, activeFile);
       }
 
       if (effectiveMode === 'hide') {
@@ -1114,9 +1192,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
           allCollapsed: !anyExpanded,
           revealFile: state.renameSyncPending ? null : activeFile
         });
-        state.renameSyncPending = false;
         state.lastAppliedKey = scope.key;
+      } else if (noteChanged && !state.renameSyncPending) {
+        this.scrollToFile(view, activeFile);
       }
+      state.renameSyncPending = false;
       this.updateFolderMeta(view);
     }
     if (captured || Array.isArray(this.settings.foldSnapshot)) {
@@ -1228,7 +1308,15 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
   getTreeState(tree, view) {
     let state = this.treeStates.get(tree);
     if (!state) {
-      state = { view, revealed: new Set(), filterFn: null, lastAppliedKey: undefined };
+      state = {
+        view,
+        revealed: new Set(),
+        filterFn: null,
+        lastAppliedKey: undefined,
+        pendingFolds: new Map(),
+        activeFile: null,
+        activeFolder: null
+      };
       state.filterFn = (item) => this.shouldShowItem(item, state);
       this.treeStates.set(tree, state);
     }

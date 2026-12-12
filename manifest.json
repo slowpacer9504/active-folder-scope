@@ -1,7 +1,7 @@
 {
   "id": "active-folder-scope",
   "name": "Active Folder Scope",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "minAppVersion": "1.15.1",
   "description": "Keep the folder tree visible in File Explorer while the files shown follow your active note, recent folders, and open tabs.",
   "author": "Slowpacer9504",
