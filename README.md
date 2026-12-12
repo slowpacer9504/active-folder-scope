@@ -4,9 +4,13 @@ See the files you're working on without losing sight of your folder tree.
 
 In a large vault, expanding File Explorer buries the current folder under files you don't need, and collapsing it hides the structure. Active Folder Scope keeps the folders visible and shows files only where you're working. When you open a note somewhere else, the file list follows.
 
-![The file explorer follows the open note from Atlas to Harbor, then restores the original folder layout when scope is turned off.](docs/demo.gif)
+![Before: 11 folders and 39 files fill the file explorer, and the current note is buried. After one click: the same 11 folders, but only the 3 files in the current folder, Atlas.](docs/before-after.png)
 
-The demo sets **Keep recent folders open** to **0** so the change is easier to see. By default, the previous folder stays open too.
+## See it in action
+
+![Three-step demo. 1: Clicking the folder-tree icon reduces 39 visible files to the 3 next to the open note, while all 11 folders stay. 2: Opening another note moves the visible files to its folder, Harbor. 3: Clicking the icon again restores the original layout.](docs/demo.gif)
+
+The yellow highlight and folding animation are added for illustration. To keep the demo simple, **Keep recent folders open** is set to **0**, and **Show hidden file counts** and **Show vault root count on toolbar button** are off. By default, the previous folder stays open too, and numbers show how many files are hidden.
 
 ## Quick start
 
