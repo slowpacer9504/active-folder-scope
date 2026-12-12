@@ -105,7 +105,7 @@ function parentPathOf(file) {
 
 function parentPathOfPath(path) {
   const idx = path.lastIndexOf('/');
-  return idx < 0 ? '/' : path.slice(0, idx);
+  return idx <= 0 ? '/' : path.slice(0, idx);
 }
 
 /** True when `path` is `target` itself or one of its ancestor folders. */
@@ -377,7 +377,9 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
     // --- Folder rules --------------------------------------------------------
     new obsidian.Setting(containerEl)
       .setName('Folder rules')
-      .setDesc('The active note and folders set to Always show files keep their paths open. You can also change rules from a folder\'s right-click menu.')
+      .setDesc(this.app.isMobile
+        ? 'The active note and folders set to Always show files keep their paths open.'
+        : 'The active note and folders set to Always show files keep their paths open. You can also change rules from a folder\'s right-click menu.')
       .setHeading();
 
     const ruleSettings = [
@@ -440,7 +442,9 @@ class ActiveFolderScopeSettingTab extends obsidian.PluginSettingTab {
 
     new obsidian.Setting(containerEl)
       .setName('Show File Explorer header button')
-      .setDesc('Show the scope mode button in the File Explorer header (right after Collapse/Expand All). Right-click it to switch expand modes or run actions.')
+      .setDesc(this.app.isMobile
+        ? 'Show the scope mode button in the File Explorer header (right after Collapse/Expand All).'
+        : 'Show the scope mode button in the File Explorer header (right after Collapse/Expand All). Right-click it to switch expand modes or run actions.')
       .addToggle(toggle => toggle
         .setValue(s.showExplorerButton)
         .onChange(async (value) => {
@@ -457,14 +461,12 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     this.initRetryTimer = null;
     this.initRetries = 0;
     this.filterApiWarned = false;
+    this.settings = Object.assign({}, DEFAULT_SETTINGS);
 
-    await this.loadSettings();
-
-    // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey, pendingFolds, activeFile, activeFolder }
+    // Per-tree state: tree -> { view, revealed, filterFn, lastAppliedKey, pendingFolds, activeFile, activeFolder, hasDimmed }
     this.treeStates = new WeakMap();
     this.folderStructure = new WeakMap();
-    this.patchedCollapseTrees = new WeakSet();
-    this.patchedFilterTrees = new WeakSet();
+    this.treePatchUninstallers = new Map();
     this.patchedRenamePrototypes = new WeakSet();
     this.metaEls = new WeakMap();
     this.injectedButtons = new Set();
@@ -491,6 +493,9 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
     this.debouncedSync = debounce(() => this.syncScope(false), 80);
     this.requestResync = debounce(() => this.syncScope(true), 150);
+
+    await this.loadSettings();
+    if (this.unloaded) return;
 
     this.addCommand({
       id: 'toggle-scope',
@@ -559,7 +564,11 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
 
     this.registerEvent(
       this.app.workspace.on('file-open', (file) => {
-        if (file) this.trackFocus(file);
+        if (file) {
+          this.trackFocus(file);
+        } else {
+          this.clearActiveFileCache();
+        }
         if (this.settings.scopeEnabled) this.debouncedSync();
       })
     );
@@ -601,8 +610,9 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       this.app.vault.on('rename', (file, oldPath) => {
         if (this.app.workspace.layoutReady === false) return;
         if (file instanceof obsidian.TFolder) {
-          this.remapPaths(oldPath, file.path);
-          if (parentPathOf(file) !== parentPathOfPath(oldPath)) {
+          const inPlaceRename = parentPathOf(file) === parentPathOfPath(oldPath);
+          this.remapPaths(oldPath, file.path, { inPlaceRename });
+          if (!inPlaceRename) {
             this.onSubfolderRemoved(parentPathOfPath(oldPath));
             this.onSubfolderAdded(file.parent);
           }
@@ -639,13 +649,14 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       clearTimeout(this.initRetryTimer);
       this.initRetryTimer = null;
     }
-    this.debouncedSync.cancel();
-    this.requestResync.cancel();
+    if (this.debouncedSync) this.debouncedSync.cancel();
+    if (this.requestResync) this.requestResync.cancel();
     this.clearAllFilters();
     this.clearAllDimmed();
     this.clearAllFolderMeta();
     this.removeAllExplorerButtons();
-    // Method patches are removed by the uninstallers registered via this.register()
+    this.uninstallAllTreePatches();
+    // Prototype-level method patches are removed by the uninstallers registered via this.register()
   }
 
   async loadSettings() {
@@ -749,6 +760,16 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       return true;
     }
     return this.isFileSupported(file);
+  }
+
+  clearActiveFileCache() {
+    for (const view of this.getExplorerViews()) {
+      const state = this.treeStates.get(view.tree);
+      if (state) {
+        state.activeFile = null;
+        state.activeFolder = null;
+      }
+    }
   }
 
   invalidateAppliedKeys() {
@@ -1077,11 +1098,13 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     if (!file || !view.fileItems[file.path] || !infinityScroll ||
         typeof infinityScroll.scrollIntoView !== 'function') return;
     const doScroll = () => {
-      if (this.unloaded || view.fileBeingRenamed) return;
+      if (this.unloaded || !this.settings.scopeEnabled || view.fileBeingRenamed) return;
       const target = view.fileItems[file.path];
       if (target) infinityScroll.scrollIntoView(target);
     };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(doScroll);
+    const raf = view.containerEl?.win?.requestAnimationFrame ||
+      (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
+    if (raf) raf(doScroll);
     else doScroll();
   }
 
@@ -1150,8 +1173,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         new obsidian.Notice('Active Folder Scope: File Explorer filter API unavailable; falling back to Dim mode.');
       }
 
-      const needsFilter = effectiveMode === 'hide' && !foreignFilter && !this.isFilterActive(view.tree);
-      const refold = force || state.lastAppliedKey !== scope.key || needsFilter;
+      const refold = force || state.lastAppliedKey !== scope.key;
 
       let anyExpanded = true;
       if (refold) {
@@ -1168,9 +1190,12 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       }
 
       // Object identity, so renaming the active note in place does not count as a new note
-      const noteChanged = Boolean(activeFile) &&
-        (state.activeFile !== activeFile || state.activeFolder !== activeFile.parent);
-      if (noteChanged) {
+      let noteChanged = false;
+      if (!activeFile) {
+        state.activeFile = null;
+        state.activeFolder = null;
+      } else if (state.activeFile !== activeFile || state.activeFolder !== activeFile.parent) {
+        noteChanged = true;
         state.activeFile = activeFile;
         state.activeFolder = activeFile.parent;
         if (!refold) this.openPathTo(view, activeFile);
@@ -1315,7 +1340,8 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         lastAppliedKey: undefined,
         pendingFolds: new Map(),
         activeFile: null,
-        activeFolder: null
+        activeFolder: null,
+        hasDimmed: false
       };
       state.filterFn = (item) => this.shouldShowItem(item, state);
       this.treeStates.set(tree, state);
@@ -1402,17 +1428,25 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     const mode = this.settings.parentFileMode;
     const active = this.settings.scopeEnabled && !view.searchQuery &&
       (mode === 'dim' || (mode === 'hide' && !this.hasTreeFilterApi(view.tree)));
+    const state = this.getTreeState(view.tree, view);
+    if (!active && !state.hasDimmed) return;
+    let anyDimmed = false;
     for (const item of Object.values(view.fileItems)) {
       if (!item || !(item.file instanceof obsidian.TFile) || !item.selfEl) continue;
       const shouldDim = active && this.isFileDisplayed(item.file, view) && !this.shouldShowParentFile(item.file, null);
+      if (shouldDim) anyDimmed = true;
       item.selfEl.toggleClass(DIMMED_CLS, shouldDim);
     }
+    state.hasDimmed = anyDimmed;
   }
 
   clearDimmed(view) {
+    const state = view.tree && this.treeStates.get(view.tree);
+    if (state && !state.hasDimmed) return;
     for (const item of Object.values(view.fileItems)) {
       if (item && item.selfEl) item.selfEl.toggleClass(DIMMED_CLS, false);
     }
+    if (state) state.hasDimmed = false;
   }
 
   clearAllDimmed() {
@@ -1538,15 +1572,23 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     return count;
   }
 
-  getFolderIndicator(path) {
+  getFolderIndicator(path, ruleSets) {
     const { settings, scope } = this;
-    if (settings.alwaysShowFilesFolders.includes(path)) {
+    const showSet = ruleSets ? ruleSets.show : settings.alwaysShowFilesFolders;
+    const expandSet = ruleSets ? ruleSets.expand : settings.alwaysExpandFolders;
+    const collapseSet = ruleSets ? ruleSets.collapse : settings.alwaysCollapseFolders;
+    const has = (col, val) => (col instanceof Set ? col.has(val) : col.includes(val));
+
+    if (has(showSet, path)) {
       return { kind: 'rule-show', icon: 'pin', label: 'Scope rule: always show files' };
     }
-    if (settings.alwaysExpandFolders.includes(path)) {
+    if (has(expandSet, path)) {
       return { kind: 'rule-expand', icon: 'folder-open', label: 'Scope rule: always expand' };
     }
-    if (settings.alwaysCollapseFolders.includes(path)) {
+    if (has(collapseSet, path)) {
+      if (scope.focusPath && isSameOrAncestor(path, scope.focusPath)) {
+        return { kind: 'focus-override', icon: 'folder-open', label: 'Kept open to reach the active note' };
+      }
       if (scope.ruleShowPaths.has(path)) {
         return { kind: 'rule-show-path', icon: 'pin', label: 'Kept open to reach a folder set to Always show files' };
       }
@@ -1575,10 +1617,18 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       }
       return;
     }
+    const appendSpan = (parent, opts) => {
+      if (typeof parent.createSpan === 'function') return parent.createSpan(opts);
+      const el = createSpan(opts);
+      parent.appendChild(el);
+      return el;
+    };
+    if (entry && entry.el.isConnected === false) {
+      item.selfEl.appendChild(entry.el);
+    }
     if (entry && entry.key === key) return;
     if (!entry) {
-      const el = createSpan({ cls: META_CLS });
-      item.selfEl.appendChild(el);
+      const el = appendSpan(item.selfEl, { cls: META_CLS });
       entry = { el, key: '' };
       this.metaEls.set(item, entry);
     }
@@ -1586,20 +1636,18 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     entry.el.empty();
 
     if (indicator) {
-      const indEl = createSpan({
+      const indEl = appendSpan(entry.el, {
         cls: INDICATOR_CLS,
         attr: { 'data-afs-kind': indicator.kind, 'aria-label': indicator.label }
       });
       obsidian.setIcon(indEl, indicator.icon);
-      entry.el.appendChild(indEl);
     }
     if (hiddenCount > 0) {
-      const badgeEl = createSpan({
+      appendSpan(entry.el, {
         cls: BADGE_CLS,
         text: String(hiddenCount),
         attr: { 'aria-label': `${hiddenCount} hidden file(s) — click the folder to show them` }
       });
-      entry.el.appendChild(badgeEl);
     }
   }
 
@@ -1611,10 +1659,15 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     const showIndicators = scopeOn && this.settings.showScopeIndicators;
     const showFolderBadge = filterActive && this.settings.showHiddenBadges;
     const showRootBadge = filterActive && this.settings.showRootBadge;
+    const ruleSets = showIndicators ? {
+      show: new Set(this.settings.alwaysShowFilesFolders),
+      expand: new Set(this.settings.alwaysExpandFolders),
+      collapse: new Set(this.settings.alwaysCollapseFolders)
+    } : null;
 
     for (const item of this.folderItemsOf(view)) {
       if (!item.selfEl) continue;
-      const indicator = showIndicators ? this.getFolderIndicator(item.file.path) : null;
+      const indicator = showIndicators ? this.getFolderIndicator(item.file.path, ruleSets) : null;
       const hiddenCount = showFolderBadge ? this.countHiddenFiles(item.file, state, view) : 0;
       this.setFolderMeta(item, indicator, hiddenCount);
     }
@@ -1701,15 +1754,30 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     for (const folderPath of [...this.lastFileByFolder.keys()]) {
       if (isSameOrAncestor(deletedPath, folderPath)) this.lastFileByFolder.delete(folderPath);
     }
+    for (const view of this.getExplorerViews()) {
+      const state = this.treeStates.get(view.tree);
+      if (!state) continue;
+      for (const path of [...state.revealed]) {
+        if (isSameOrAncestor(deletedPath, path)) state.revealed.delete(path);
+      }
+    }
   }
 
-  /** Keeps rules, recent folders, widened root, last-opened map and saved folds pointing at a renamed folder. */
-  remapPaths(oldPath, newPath) {
+  /** Keeps rules, recent folders, widened root, revealed folders, last-opened map and saved folds pointing at a renamed folder. */
+  remapPaths(oldPath, newPath, { inPlaceRename = false } = {}) {
     const s = this.settings;
+    const prevKey = this.scope.key;
+    const hadTargetRule = RULE_KEYS.some(key =>
+      s[key].some(p => isSameOrAncestor(p, newPath) || isSameOrAncestor(newPath, p))
+    );
     let changed = false;
     const remapList = (list) => {
-      const next = list.map(p => remapPath(p, oldPath, newPath));
-      if (next.some((p, i) => p !== list[i])) changed = true;
+      const next = [];
+      for (const item of list) {
+        const mapped = remapPath(item, oldPath, newPath);
+        if (!next.includes(mapped)) next.push(mapped);
+      }
+      if (next.length !== list.length || next.some((p, i) => p !== list[i])) changed = true;
       return next;
     };
     for (const key of RULE_KEYS) s[key] = remapList(s[key]);
@@ -1720,14 +1788,36 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
         if (Array.isArray(s.foldSnapshot[k])) s.foldSnapshot[k] = remapList(s.foldSnapshot[k]);
       }
     }
-    this.recentFolders = this.recentFolders.map(p => remapPath(p, oldPath, newPath));
+    this.recentFolders = [...new Set(this.recentFolders.map(p => remapPath(p, oldPath, newPath)))];
     if (this.focusPath) this.focusPath = remapPath(this.focusPath, oldPath, newPath);
     if (this.widenedRoot) this.widenedRoot = remapPath(this.widenedRoot, oldPath, newPath);
+    this.resetWidenedIfOutside(this.focusPath);
     const nextLastFiles = new Map();
     for (const [folderPath, filePath] of this.lastFileByFolder.entries()) {
       nextLastFiles.set(remapPath(folderPath, oldPath, newPath), remapPath(filePath, oldPath, newPath));
     }
     this.lastFileByFolder = nextLastFiles;
+
+    const views = this.getExplorerViews();
+    for (const view of views) {
+      const state = this.treeStates.get(view.tree);
+      if (!state || state.revealed.size === 0) continue;
+      const nextRevealed = new Set();
+      for (const path of state.revealed) nextRevealed.add(remapPath(path, oldPath, newPath));
+      state.revealed = nextRevealed;
+    }
+
+    // Renaming a folder in place keeps the tree structure identical; keep manual folds and scroll
+    if (inPlaceRename && !hadTargetRule && this.settings.scopeEnabled) {
+      const nextScope = this.computeScope();
+      for (const view of views) {
+        const state = this.treeStates.get(view.tree);
+        if (state && state.lastAppliedKey === prevKey) {
+          state.lastAppliedKey = nextScope.key;
+        }
+      }
+      this.scope = nextScope;
+    }
     if (changed) this.saveSettings();
   }
 
@@ -1751,20 +1841,58 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
     }
   }
 
+  uninstallAllTreePatches() {
+    if (!this.treePatchUninstallers) return;
+    for (const uninstallers of this.treePatchUninstallers.values()) {
+      for (const uninstall of uninstallers) uninstall();
+    }
+    this.treePatchUninstallers.clear();
+  }
+
+  pruneClosedTreePatches(liveTrees) {
+    for (const [tree, uninstallers] of [...this.treePatchUninstallers.entries()]) {
+      if (liveTrees.has(tree)) continue;
+      for (const uninstall of uninstallers) uninstall();
+      this.treePatchUninstallers.delete(tree);
+    }
+  }
+
   /** Hooks native Collapse/Expand All, the tree filter, folder clicks and "Reveal file" so the scope never locks the explorer. */
   installExplorerPatches() {
     const plugin = this;
+    const views = this.getExplorerViews();
+    this.pruneClosedTreePatches(new Set(views.map(v => v.tree)));
 
-    for (const view of this.getExplorerViews()) {
+    for (const view of views) {
       const { tree } = view;
 
-      // Native Collapse/Expand All button -> tree.toggleCollapseAll() -> tree.setCollapseAll()
-      if (!this.patchedCollapseTrees.has(tree) && typeof tree.setCollapseAll === 'function') {
-        this.patchedCollapseTrees.add(tree);
-        this.register(patchMethod(tree, 'setCollapseAll', original => function (collapsed, ...rest) {
-          if (this.isAllCollapsed !== collapsed) plugin.onNativeCollapseAll(view);
-          return original.call(this, collapsed, ...rest);
-        }));
+      if (!this.treePatchUninstallers.has(tree)) {
+        const uninstallers = [];
+        // Native Collapse/Expand All button -> tree.toggleCollapseAll() -> tree.setCollapseAll()
+        if (typeof tree.setCollapseAll === 'function') {
+          uninstallers.push(patchMethod(tree, 'setCollapseAll', original => function (collapsed, ...rest) {
+            if (this.isAllCollapsed !== collapsed) plugin.onNativeCollapseAll(view);
+            return original.call(this, collapsed, ...rest);
+          }));
+        }
+        // Search replaces our filter (drop badges/dim/indicators); clearing search re-applies scope
+        if (typeof tree.setSearchFilter === 'function') {
+          uninstallers.push(patchMethod(tree, 'setSearchFilter', original => function (filterFn, ...rest) {
+            const result = original.call(this, filterFn, ...rest);
+            if (!plugin.ownFilterCall) {
+              if (!plugin.isFilterActive(this)) {
+                plugin.clearFolderMeta(view);
+                plugin.clearDimmed(view);
+              }
+              if (!filterFn && !view.searchQuery) {
+                if (plugin.settings.scopeEnabled) plugin.debouncedSync();
+                else if (plugin.restorePendingFolds()) plugin.saveSettings();
+              }
+            }
+            return result;
+          }));
+        }
+        this.treePatchUninstallers.set(tree, uninstallers);
       }
 
       const viewPrototype = Object.getPrototypeOf(view);
@@ -1780,27 +1908,6 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
             } else {
               if (state) state.renameSyncPending = false;
               if (plugin.restorePendingFolds()) plugin.saveSettings();
-            }
-          }
-          return result;
-        }));
-      }
-
-      // Search replaces our filter (drop badges/dim/indicators); clearing search re-applies scope
-      if (!this.patchedFilterTrees.has(tree) && typeof tree.setSearchFilter === 'function') {
-        this.patchedFilterTrees.add(tree);
-        this.register(patchMethod(tree, 'setSearchFilter', original => function (filterFn, ...rest) {
-          const result = original.call(this, filterFn, ...rest);
-          if (!plugin.ownFilterCall) {
-            if (!plugin.isFilterActive(this)) {
-              const st = plugin.treeStates.get(this);
-              if (st) st.lastAppliedKey = undefined;
-              plugin.clearFolderMeta(view);
-              plugin.clearDimmed(view);
-            }
-            if (!filterFn && !view.searchQuery) {
-              if (plugin.settings.scopeEnabled) plugin.debouncedSync();
-              else if (plugin.restorePendingFolds()) plugin.saveSettings();
             }
           }
           return result;
@@ -1937,6 +2044,9 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
   }
 
   injectExplorerButtons() {
+    for (const btn of [...this.injectedButtons]) {
+      if (btn.isConnected === false) this.injectedButtons.delete(btn);
+    }
     if (!this.settings.showExplorerButton) {
       this.removeAllExplorerButtons();
       return;
@@ -1950,10 +2060,13 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       const navButtons = container.querySelector('.nav-buttons-container');
       if (!navButtons || navButtons.querySelector(`.${BUTTON_CLS}`)) continue;
 
-      const btn = createEl('div', {
+      const btnOpts = {
         cls: `clickable-icon nav-action-button ${BUTTON_CLS}`,
         attr: { tabindex: '0', role: 'button' }
-      });
+      };
+      const btn = typeof navButtons.createEl === 'function'
+        ? navButtons.createEl('div', btnOpts)
+        : createEl('div', btnOpts);
       obsidian.setIcon(btn, 'folder-tree');
       this.updateButtonLabel(btn, 0);
 
@@ -1979,7 +2092,7 @@ module.exports = class ActiveFolderScopePlugin extends obsidian.Plugin {
       const anchor = view.collapseOrExpandAllEl;
       if (anchor && anchor.parentElement === navButtons) {
         anchor.after(btn);
-      } else {
+      } else if (btn.parentElement !== navButtons) {
         navButtons.append(btn);
       }
       this.injectedButtons.add(btn);

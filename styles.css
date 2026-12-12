@@ -90,6 +90,7 @@
 }
 
 .nav-file-title.afs-dimmed-file:hover,
+.nav-file-title.afs-dimmed-file:focus-visible,
 .nav-file-title.afs-dimmed-file.is-active {
   opacity: 1;
 }
@@ -128,6 +129,11 @@
   padding: 2px;
   height: 18px;
   width: 18px;
+}
+
+.is-mobile .afs-rule-chip-remove {
+  height: 28px;
+  width: 28px;
 }
 
 .afs-rule-chip-remove svg {

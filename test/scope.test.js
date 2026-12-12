@@ -28,10 +28,12 @@ class Plugin {
   constructor(app) {
     this.app = app;
     this.cleanups = [];
+    this.events = [];
+    this.commands = [];
   }
   register(fn) { this.cleanups.push(fn); }
-  registerEvent() {}
-  addCommand() {}
+  registerEvent(ev) { this.events.push(ev); }
+  addCommand(cmd) { this.commands.push(cmd); }
   addSettingTab() {}
   async loadData() { return this.data; }
   async saveData(data) { this.data = structuredClone(data); }
@@ -49,9 +51,25 @@ Module._load = function (id, ...rest) {
 const ActiveFolderScope = require('../main.js');
 Module._load = load;
 
-const element = () => ({
-  toggleClass() {}, appendChild() {}, remove() {}, empty() {}, setAttr() {}, removeAttribute() {}
-});
+const element = () => {
+  const classes = new Set();
+  const el = {
+    classes,
+    toggleCalls: 0,
+    toggleClass(cls, force) {
+      this.toggleCalls++;
+      if (force) classes.add(cls);
+      else classes.delete(cls);
+    },
+    appendChild() {},
+    createSpan() { return element(); },
+    remove() {},
+    empty() {},
+    setAttr() {},
+    removeAttribute() {}
+  };
+  return el;
+};
 globalThis.createSpan = element;
 
 class FolderItem {
@@ -66,24 +84,41 @@ class FolderItem {
 async function setup(settings = {}) {
   const root = new TFolder('', null);
   const handlers = {};
-  const view = { fileItems: {}, searchQuery: null, fileBeingRenamed: null, ready: true };
-  const scrolls = [];
-  view.tree = {
-    filter: null,
-    setSearchFilter(fn) { this.filter = fn; },
-    applySearchFilter() {},
-    infinityScroll: { invalidateAll() {}, scrollIntoView: item => scrolls.push(item.file.path) }
+  const createExplorer = (id = 'explorer') => {
+    const scrolls = [];
+    const view = { fileItems: {}, searchQuery: null, fileBeingRenamed: null, ready: true };
+    view.tree = {
+      filter: null,
+      isAllCollapsed: false,
+      setSearchFilter(fn) { this.filter = fn; },
+      applySearchFilter() {},
+      setCollapseAll(collapsed) { this.isAllCollapsed = collapsed; },
+      infinityScroll: { invalidateAll() {}, scrollIntoView: item => scrolls.push(item.file.path) }
+    };
+    const leaf = { id, view };
+    view.leaf = leaf;
+    return { leaf, view, scrolls };
   };
-  const leaf = { id: 'explorer', view };
-  view.leaf = leaf;
+  const primary = createExplorer('explorer');
+  const leaves = [primary.leaf];
+  const { view, scrolls } = primary;
   let active = null;
 
   const all = (folder = root) => [folder, ...folder.children.flatMap(c => c instanceof TFolder ? all(c) : [c])];
   const find = path => all().find(f => f.path === path) || null;
+  const populateView = targetView => {
+    for (const file of all()) {
+      targetView.fileItems[file.path] = file instanceof TFolder
+        ? new FolderItem(targetView, file)
+        : { file, selfEl: element(), shouldDisplay: () => true };
+    }
+  };
   const addItem = file => {
-    view.fileItems[file.path] = file instanceof TFolder
-      ? new FolderItem(view, file)
-      : { file, selfEl: element(), shouldDisplay: () => true };
+    for (const leaf of leaves) {
+      leaf.view.fileItems[file.path] = file instanceof TFolder
+        ? new FolderItem(leaf.view, file)
+        : { file, selfEl: element(), shouldDisplay: () => true };
+    }
   };
   const make = path => {
     const parts = path.split('/');
@@ -94,7 +129,7 @@ async function setup(settings = {}) {
     addItem(file);
     return file;
   };
-  const on = (name, fn) => { handlers[name] = fn; };
+  const on = (name, fn) => { handlers[name] = fn; return { name, fn }; };
   const app = {
     vault: { on, getRoot: () => root, getAbstractFileByPath: find, getAllLoadedFiles: () => all() },
     workspace: {
@@ -102,7 +137,7 @@ async function setup(settings = {}) {
       layoutReady: true,
       onLayoutReady: fn => fn(),
       getActiveFile: () => active,
-      getLeavesOfType: () => [leaf],
+      getLeavesOfType: () => leaves,
       iterateAllLeaves() {}
     }
   };
@@ -123,12 +158,25 @@ async function setup(settings = {}) {
     plugin.syncScope(false);
   };
   const ctx = {
-    plugin, view, scrolls, find, sync,
+    plugin, app, view, scrolls, find, sync, handlers, leaves,
     item: path => view.fileItems[path],
     open(path) {
-      active = find(path);
+      active = path ? find(path) : null;
       handlers['file-open'](active);
       sync();
+    },
+    addExplorer(id) {
+      const exp = createExplorer(id);
+      populateView(exp.view);
+      leaves.push(exp.leaf);
+      handlers['layout-change']();
+      sync();
+      return exp;
+    },
+    removeExplorer(leaf) {
+      const idx = leaves.indexOf(leaf);
+      if (idx >= 0) leaves.splice(idx, 1);
+      handlers['layout-change']();
     },
     create(path) {
       const file = make(path);
@@ -138,7 +186,9 @@ async function setup(settings = {}) {
     },
     remove(path) {
       const file = find(path);
-      for (const f of file instanceof TFolder ? all(file) : [file]) delete view.fileItems[f.path];
+      for (const leaf of leaves) {
+        for (const f of file instanceof TFolder ? all(file) : [file]) delete leaf.view.fileItems[f.path];
+      }
       file.parent.children.splice(file.parent.children.indexOf(file), 1);
       handlers.delete(file);
       sync();
@@ -146,16 +196,21 @@ async function setup(settings = {}) {
     move(path, parentPath, name) {
       const file = find(path);
       const moved = file instanceof TFolder ? all(file) : [file];
-      const items = moved.map(f => {
-        const item = view.fileItems[f.path];
-        delete view.fileItems[f.path];
-        return item;
-      });
+      const byLeaf = leaves.map(leaf => ({
+        leaf,
+        items: moved.map(f => {
+          const item = leaf.view.fileItems[f.path];
+          delete leaf.view.fileItems[f.path];
+          return item;
+        })
+      }));
       file.parent.children.splice(file.parent.children.indexOf(file), 1);
       file.parent = parentPath === '/' ? root : find(parentPath);
       file.name = name || file.name;
       file.parent.children.push(file);
-      items.forEach(item => { view.fileItems[item.file.path] = item; });
+      for (const { leaf, items } of byLeaf) {
+        items.forEach(item => { if (item) leaf.view.fileItems[item.file.path] = item; });
+      }
       handlers.rename(file, path);
       sync();
     }
@@ -278,4 +333,219 @@ test('a folder follows the expand mode when it gains or loses its only subfolder
   t.remove('Inbox/Later');
   assert.equal(t.item('Inbox').collapsed, true);
   assert.equal(t.plugin.shouldShowParentFile(t.find('Inbox/Idea.md'), null), true);
+});
+
+test('reopening the same note after an empty tab expands its folder and scrolls to it', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.item('Projects/Atlas').setCollapsed(true);
+  t.scrolls.length = 0;
+
+  t.open(null);
+  t.open(ATLAS);
+  assert.equal(t.item('Projects/Atlas').collapsed, false);
+  assert.deepEqual(t.scrolls, [ATLAS]);
+});
+
+test('renaming or deleting a revealed folder keeps revealed state accurate', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.plugin.revealAllHiddenFiles();
+  assert.equal(t.view.tree.filter({ file: t.find('Library/Reading list.md') }), true);
+
+  t.move('Library', '/', '도서관 & [자료]');
+  assert.equal(t.view.tree.filter({ file: t.find('도서관 & [자료]/Reading list.md') }), true);
+
+  // Recreating a folder at the old path must not inherit the old revealed state
+  t.create('Library');
+  t.create('Library/Sub');
+  t.create('Library/New.md');
+  assert.equal(t.view.tree.filter({ file: t.find('Library/New.md') }), false);
+
+  // Deleting a revealed folder clears its entry too
+  t.remove('도서관 & [자료]');
+  t.create('도서관 & [자료]');
+  t.create('도서관 & [자료]/Sub');
+  t.create('도서관 & [자료]/Fresh.md');
+  assert.equal(t.view.tree.filter({ file: t.find('도서관 & [자료]/Fresh.md') }), false);
+});
+
+test('renaming the active folder in place keeps manual folds, while moving it resets widened scope', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  await t.plugin.widenScopeToParent();
+  assert.equal(t.plugin.widenedRoot, 'Projects');
+
+  t.item('Inbox').setCollapsed(false);
+  t.item('Library').setCollapsed(true);
+  t.scrolls.length = 0;
+
+  t.move('Projects/Atlas', 'Projects', 'Nebula');
+  assert.equal(t.item('Inbox').collapsed, false);
+  assert.equal(t.item('Library').collapsed, true);
+  assert.deepEqual(t.scrolls, []);
+  assert.equal(t.plugin.widenedRoot, 'Projects');
+
+  // Moving the active folder outside the widened parent clears widenedRoot
+  t.move('Projects/Nebula', 'Library');
+  assert.equal(t.plugin.widenedRoot, null);
+  assert.equal(t.item('Library').collapsed, false);
+  assert.equal(t.item('Library/Nebula').collapsed, false);
+});
+
+test('unloading during initial loadData does not throw or register listeners afterward', async () => {
+  const root = new TFolder('', null);
+  const app = {
+    vault: { on() {}, getRoot: () => root, getAbstractFileByPath: () => null, getAllLoadedFiles: () => [root] },
+    workspace: { on() {}, layoutReady: true, onLayoutReady() {}, getActiveFile: () => null, getLeavesOfType: () => [], iterateAllLeaves() {} }
+  };
+  let resolveLoad;
+  const plugin = new ActiveFolderScope(app);
+  plugin.loadData = () => new Promise(r => { resolveLoad = r; });
+
+  const loadPromise = plugin.onload();
+  assert.doesNotThrow(() => plugin.onunload());
+  resolveLoad({ scopeEnabled: true });
+  await loadPromise;
+  assert.equal(plugin.events.length, 0);
+  assert.equal(plugin.commands.length, 0);
+});
+
+test('closing explorers cleans up per-tree patches and onunload restores active explorer', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  const baseCleanups = t.plugin.cleanups.length;
+  assert.equal(t.plugin.treePatchUninstallers.size, 1);
+
+  for (let i = 0; i < 5; i++) {
+    const exp = t.addExplorer(`extra-${i}`);
+    assert.equal(t.plugin.treePatchUninstallers.size, 2);
+    t.removeExplorer(exp.leaf);
+    assert.equal(t.plugin.treePatchUninstallers.size, 1);
+  }
+  assert.equal(t.plugin.cleanups.length, baseCleanups);
+
+  t.plugin.onunload();
+  assert.equal(t.view.tree.filter, null);
+  assert.equal(t.plugin.treePatchUninstallers.size, 0);
+});
+
+test('clearing explorer search restores filter without losing manual folds or revealed files', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.item('Inbox').setCollapsed(false);
+  t.plugin.revealAllHiddenFiles();
+
+  // Simulate File Explorer search starting and clearing
+  t.view.searchQuery = 'atlas';
+  t.view.tree.setSearchFilter(() => true);
+  t.view.searchQuery = '';
+  t.view.tree.setSearchFilter(null);
+  t.sync();
+
+  assert.equal(t.plugin.isFilterActive(t.view.tree), true);
+  assert.equal(t.item('Inbox').collapsed, false);
+  assert.equal(t.view.tree.filter({ file: t.find('Library/Reading list.md') }), true);
+});
+
+test('scheduled scroll is skipped if scope mode is disabled before animation frame', async () => {
+  const queued = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = fn => queued.push(fn);
+  try {
+    const t = await setup();
+    t.open(ATLAS);
+    await t.plugin.enableScope();
+    assert.ok(queued.length > 0);
+    t.scrolls.length = 0;
+
+    await t.plugin.disableScope(true);
+    while (queued.length) queued.shift()();
+    assert.deepEqual(t.scrolls, []);
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+  }
+});
+
+test('folder click reveals hidden files, collapsing re-hides them, and singleLeafBrowse closes peer leaves', async () => {
+  const t = await setup({ singleLeafBrowse: true });
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+
+  // Library is expanded with a hidden file: first click reveals it without collapsing
+  const libraryItem = t.item('Library');
+  assert.equal(libraryItem.collapsed, false);
+  assert.equal(t.view.tree.filter({ file: t.find('Library/Reading list.md') }), false);
+  libraryItem.onSelfClick({ button: 0 });
+  assert.equal(libraryItem.collapsed, false);
+  assert.equal(t.view.tree.filter({ file: t.find('Library/Reading list.md') }), true);
+
+  // Second click collapses Library and re-hides its files
+  libraryItem.onSelfClick({ button: 0 });
+  assert.equal(libraryItem.collapsed, true);
+  assert.equal(t.view.tree.filter({ file: t.find('Library/Reading list.md') }), false);
+
+  // Single leaf browse: opening Harbor closes manually opened Inbox, while active Atlas stays open
+  t.item('Inbox').onSelfClick({ button: 0 });
+  assert.equal(t.item('Inbox').collapsed, false);
+  t.item('Projects/Harbor').onSelfClick({ button: 0 });
+  assert.equal(t.item('Projects/Harbor').collapsed, false);
+  assert.equal(t.item('Inbox').collapsed, true);
+  assert.equal(t.item('Projects/Atlas').collapsed, false);
+});
+
+test('dim mode dims parent files and hide mode skips unnecessary dim clears', async () => {
+  const t = await setup({ parentFileMode: 'hide' });
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+
+  const readingEl = t.item('Library/Reading list.md').selfEl;
+  const before = readingEl.toggleCalls;
+  t.sync();
+  assert.equal(readingEl.toggleCalls, before, 'hide mode should not traverse items to clear dim');
+
+  t.plugin.settings.parentFileMode = 'dim';
+  t.plugin.syncScope(true);
+  assert.equal(readingEl.classes.has('afs-dimmed-file'), true);
+  assert.equal(t.item(ATLAS).selfEl.classes.has('afs-dimmed-file'), false);
+
+  await t.plugin.disableScope(true);
+  assert.equal(readingEl.classes.has('afs-dimmed-file'), false);
+});
+
+test('folder rules resolve conflicts, deduplicate on rename, and reflect active-note override indicator', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+
+  await t.plugin.addFolderRule('alwaysExpandFolders', 'Projects');
+  await t.plugin.addFolderRule('alwaysCollapseFolders', 'Projects');
+  assert.deepEqual(t.plugin.settings.alwaysExpandFolders, []);
+  assert.deepEqual(t.plugin.settings.alwaysCollapseFolders, ['Projects']);
+
+  // Projects is kept open for active note ATLAS, so its indicator should reflect the override
+  assert.equal(t.plugin.getFolderIndicator('Projects').kind, 'focus-override');
+
+  // Renaming into a path that already has a rule must not create duplicates
+  t.plugin.settings.alwaysExpandFolders = ['Inbox', 'Archive'];
+  t.move('Inbox', '/', 'Archive');
+  assert.deepEqual(t.plugin.settings.alwaysExpandFolders, ['Archive']);
+});
+
+test('legacy settings migrate cleanly and native Collapse All turns off scope mode', async () => {
+  const t = await setup({ autoApplyOnFileOpen: true, hideParentFolderFiles: false });
+  assert.equal(t.plugin.settings.scopeEnabled, true);
+  assert.equal(t.plugin.settings.parentFileMode, 'off');
+  assert.equal('autoApplyOnFileOpen' in t.plugin.settings, false);
+  assert.equal('hideParentFolderFiles' in t.plugin.settings, false);
+
+  t.open(ATLAS);
+  t.view.tree.setCollapseAll(true);
+  assert.equal(t.plugin.settings.scopeEnabled, false);
+  assert.equal(t.plugin.settings.foldSnapshot, null);
 });
