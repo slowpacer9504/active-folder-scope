@@ -102,11 +102,13 @@ class FolderItem {
   onSelfClick() { this.setCollapsed(!this.collapsed); }
 }
 
+const STATE_KEY = 'active-folder-scope-state';
+
 /** Library/Reference, Projects/Atlas and Projects/Harbor, like the demo vault. */
-async function setup(settings = {}) {
+async function setup(settings = {}, { storage = new Map(), explorerId = 'explorer', folds = [] } = {}) {
   const root = new TFolder('', null);
   const handlers = {};
-  const createExplorer = (id = 'explorer') => {
+  const createExplorer = id => {
     const scrolls = [];
     const view = { fileItems: {}, searchQuery: null, fileBeingRenamed: null, ready: true };
     view.tree = {
@@ -121,12 +123,10 @@ async function setup(settings = {}) {
     view.leaf = leaf;
     return { leaf, view, scrolls };
   };
-  const primary = createExplorer('explorer');
+  const primary = createExplorer(explorerId);
   const leaves = [primary.leaf];
   const { view, scrolls } = primary;
   let active = null;
-
-  const storage = new Map();
 
   const all = (folder = root) => [folder, ...folder.children.flatMap(c => c instanceof TFolder ? all(c) : [c])];
   const find = path => all().find(f => f.path === path) || null;
@@ -173,6 +173,8 @@ async function setup(settings = {}) {
     'Projects/Harbor', 'Projects/Harbor/Harbor brief.md', 'Inbox', 'Inbox/Idea.md'
   ]) make(path);
 
+  for (const path of folds) view.fileItems[path].setCollapsed(false);
+
   const plugin = new ActiveFolderScope(app);
   plugin.data = { showExplorerButton: false, ...settings };
   await plugin.onload();
@@ -184,7 +186,8 @@ async function setup(settings = {}) {
     plugin.syncScope(false);
   };
   const ctx = {
-    plugin, app, view, scrolls, find, sync, handlers, leaves,
+    plugin, app, view, scrolls, find, sync, handlers, leaves, storage,
+    deviceState: () => storage.get(STATE_KEY),
     item: path => view.fileItems[path],
     openFolders: () => Object.values(view.fileItems)
       .filter(item => item instanceof FolderItem && item.file.parent && !item.collapsed)
@@ -485,7 +488,7 @@ test('closing explorers cleans up per-tree patches and onunload restores active 
   assert.equal(t.plugin.treePatchUninstallers.size, 0);
 });
 
-test('unloading restores the previous folders, even during a search, without touching saved data', async () => {
+test('unloading restores the previous folders, even during a search', async () => {
   for (const searching of [false, true]) {
     const t = await setup();
     t.item('Library').setCollapsed(false);
@@ -497,14 +500,11 @@ test('unloading restores the previous folders, even during a search, without tou
       t.view.searchQuery = { query: 'atlas' };
       t.view.tree.setSearchFilter(() => true);
     }
-    const data = structuredClone(t.plugin.data);
 
     t.plugin.unload();
     assert.deepEqual(t.openFolders(), ['Library']);
     assert.deepEqual(savedFolds, ['Library'], 'Obsidian stores the restored folds right away');
-    assert.deepEqual(t.plugin.data, data);
-    await t.plugin.settingsWrite;
-    assert.equal(t.plugin.data.scopeEnabled, true, 'scope mode resumes when the plugin is enabled again');
+    assert.deepEqual(t.deviceState(), { scopeEnabled: true, foldSnapshots: {} }, 'scope mode resumes when the plugin is enabled again');
   }
 });
 
@@ -522,7 +522,7 @@ test('unloading restores folders still waiting for a search to end', async () =>
   t.view.tree.filter = null;
   await t.reload();
   assert.deepEqual(t.openFolders(), ['Library']);
-  assert.equal(t.plugin.data.foldSnapshot, null, 'the used snapshot cannot come back after a restart');
+  assert.deepEqual(t.deviceState().foldSnapshots, {}, 'the used snapshot cannot come back after a restart');
 });
 
 test('enabling again remembers the folders as they were left while disabled', async () => {
@@ -540,7 +540,7 @@ test('enabling again remembers the folders as they were left while disabled', as
   assert.deepEqual(t.openFolders(), ['Inbox']);
 });
 
-test('keeps the remembered folders when the app restarts or an older version left the tree folded', async () => {
+test('keeps the remembered folders when the app restarts', async () => {
   const t = await setup();
   t.item('Library').setCollapsed(false);
   t.open(ATLAS);
@@ -664,8 +664,8 @@ test('native Collapse All turns off scope mode', async () => {
   t.open(ATLAS);
   await t.plugin.enableScope();
   t.view.tree.setCollapseAll(true);
-  assert.equal(t.plugin.settings.scopeEnabled, false);
-  assert.equal(t.plugin.settings.foldSnapshot, null);
+  assert.equal(t.plugin.scopeEnabled, false);
+  assert.deepEqual(t.plugin.foldSnapshots, {});
 });
 
 test('a folder renamed onto the path of a deleted folder keeps its own rule', async () => {
@@ -780,4 +780,125 @@ test('the toolbar menu offers to reveal files while the filter hides them', asyn
   t.open(ATLAS);
   await t.plugin.enableScope();
   assert.equal(t.menuTitles().includes('Reveal hidden files'), true);
+});
+
+test('each device keeps its own on/off state and folders, and shares only settings', async () => {
+  const mac = await setup({}, { explorerId: 'mac' });
+  mac.item('Library').setCollapsed(false);
+  mac.open(ATLAS);
+  await mac.plugin.enableScope();
+  await mac.plugin.addFolderRule('alwaysExpandFolders', 'Inbox');
+  assert.equal('scopeEnabled' in mac.plugin.data, false);
+  assert.equal('foldSnapshot' in mac.plugin.data, false);
+
+  const phone = await setup(structuredClone(mac.plugin.data), { explorerId: 'phone' });
+  assert.equal(phone.plugin.scopeEnabled, false);
+  assert.deepEqual(phone.plugin.settings.alwaysExpandFolders, ['Inbox']);
+  await phone.plugin.enableScope();
+  await phone.plugin.disableScope(true);
+
+  mac.plugin.data = structuredClone(phone.plugin.data);
+  await mac.plugin.onExternalSettingsChange();
+  assert.equal(mac.plugin.scopeEnabled, true);
+  await mac.plugin.disableScope(true);
+  assert.deepEqual(mac.openFolders(), ['Library']);
+});
+
+test('settings changed on another device are applied and not overwritten', async () => {
+  const t = await setup({ expandMode: 'path', recentFolderCount: 0 });
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  const { settings } = t.plugin;
+  assert.equal(t.item('Inbox').collapsed, true);
+
+  t.plugin.data = { ...t.plugin.data, alwaysExpandFolders: ['Inbox'] };
+  await t.plugin.onExternalSettingsChange();
+  assert.equal(t.plugin.settings, settings, 'an open settings tab keeps editing the live settings');
+  t.plugin.requestResync.cancel();
+  t.plugin.syncScope(true);
+  assert.equal(t.item('Inbox').collapsed, false);
+
+  await t.plugin.addFolderRule('alwaysShowFilesFolders', 'Library');
+  assert.deepEqual(t.plugin.data.alwaysExpandFolders, ['Inbox']);
+
+  // Nothing this version uses changed: folders opened by hand stay as they are
+  let resyncs = 0;
+  t.plugin.requestResync = Object.assign(() => { resyncs++; }, { cancel() {} });
+  t.plugin.data = { ...t.plugin.data, scopeEnabled: false, foldSnapshot: { other: [] } };
+  await t.plugin.onExternalSettingsChange();
+  assert.equal(resyncs, 0);
+  assert.equal(t.plugin.scopeEnabled, true);
+});
+
+test('updating from 1.4.x keeps scope mode on and the remembered folders on every device', async () => {
+  const shared = { scopeEnabled: true, foldSnapshot: { mac: ['Library'], phone: ['Inbox'] } };
+  const mac = await setup(structuredClone(shared), { explorerId: 'mac', folds: ['Projects', 'Projects/Atlas'] });
+  assert.equal(mac.plugin.scopeEnabled, true);
+  mac.open(ATLAS);
+  await mac.plugin.addFolderRule('alwaysExpandFolders', 'Projects');
+
+  // The phone updates later, from the settings file the Mac has saved since
+  const phone = await setup(structuredClone(mac.plugin.data), { explorerId: 'phone', folds: ['Projects', 'Projects/Atlas'] });
+  assert.equal(phone.plugin.scopeEnabled, true);
+
+  await mac.plugin.disableScope(true);
+  await phone.plugin.disableScope(true);
+  assert.deepEqual(mac.openFolders(), ['Library']);
+  assert.deepEqual(phone.openFolders(), ['Inbox']);
+
+  // Old values are read once only
+  await mac.reload();
+  assert.equal(mac.plugin.scopeEnabled, false);
+});
+
+test('updating from 1.4.8 or later ignores folders that version already restored', async () => {
+  const storage = new Map([['active-folder-scope-restored', ['explorer']]]);
+  const t = await setup({ scopeEnabled: true, foldSnapshot: { explorer: ['Library'] } }, { storage, folds: ['Inbox'] });
+  assert.equal(storage.has('active-folder-scope-restored'), false);
+  t.open(ATLAS);
+  await t.plugin.disableScope(true);
+  assert.deepEqual(t.openFolders(), ['Inbox']);
+});
+
+test('remembered folders of closed explorers are dropped at the next start', async () => {
+  const t = await setup();
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  const extra = t.addExplorer('extra');
+  assert.deepEqual(Object.keys(t.deviceState().foldSnapshots), ['explorer', 'extra']);
+  t.removeExplorer(extra.leaf);
+
+  const next = new ActiveFolderScope(t.app);
+  next.data = structuredClone(t.plugin.data);
+  await next.onload();
+  next.requestResync.cancel();
+  assert.deepEqual(Object.keys(t.deviceState().foldSnapshots), ['explorer']);
+});
+
+test('renaming a folder keeps the remembered folders pointing at it', async () => {
+  const t = await setup();
+  t.item('Library').setCollapsed(false);
+  t.open(ATLAS);
+  await t.plugin.enableScope();
+  t.move('Library', '/', 'Books');
+  assert.deepEqual(t.deviceState().foldSnapshots, { explorer: ['Books'] });
+  await t.plugin.disableScope(true);
+  assert.deepEqual(t.openFolders(), ['Books']);
+});
+
+test('widening the scope needs a folder to start from', async () => {
+  const t = await setup();
+  notices.length = 0;
+  await t.plugin.widenScopeToParent();
+  assert.equal(t.plugin.scopeEnabled, false);
+  assert.match(notices.at(-1), /open a note first/);
+
+  t.open(ATLAS);
+  await t.plugin.widenScopeToParent();
+  assert.equal(t.plugin.scopeEnabled, true);
+  assert.equal(t.plugin.widenedRoot, 'Projects');
+  await t.plugin.widenScopeToParent();
+  assert.equal(t.plugin.widenedRoot, '/');
+  await t.plugin.widenScopeToParent();
+  assert.match(notices.at(-1), /already at vault root/);
 });
